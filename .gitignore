@@ -36,6 +36,9 @@ yarn-error.log*
 supabase/.branches
 supabase/.temp
 
+# Superpowers execution ledgers and task artifacts
+/.superpowers/
+
 # OS & Editor Files
 .DS_Store
 *.pem

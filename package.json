@@ -6,6 +6,7 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
+    "test": "tsx --test",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
     "check:all": "npm run typecheck && npm run lint",
@@ -37,6 +38,7 @@
     "eslint-config-next": "16.4.6",
     "supabase": "^2.78.1",
     "tailwindcss": "4.3.3",
+    "tsx": "^4.23.15",
     "typescript": "^5"
   }
 }
