@@ -6,6 +6,11 @@
 import { redirect } from 'next/navigation';
 import { revalidatePath } from 'next/cache';
 import { createSupabaseServerClient } from '@/lib/supabase/server';
+import { getDemoLoginConfig } from '@/lib/env/server';
+import {
+  demoRoleMatchesProfile,
+  resolveDemoLoginEmail,
+} from './demo-login';
 import { loginFormSchema } from './auth.schemas';
 
 export interface AuthActionResult {
@@ -25,7 +30,8 @@ export async function loginWithEmailPasswordAction(
 ): Promise<AuthActionResult> {
   // 1. Validasi input di sisi server dengan Zod
   const rawInput = {
-    email: formData.get('email'),
+    email: formData.get('email') || undefined,
+    demoRole: formData.get('demoRole') || undefined,
     password: formData.get('password'),
     redirectTo: formData.get('redirectTo') ?? '/dashboard',
   };
@@ -40,7 +46,34 @@ export async function loginWithEmailPasswordAction(
     };
   }
 
-  const { email, password, redirectTo } = parsed.data;
+  const { password, redirectTo, demoRole } = parsed.data;
+  const demoLoginConfig = getDemoLoginConfig();
+  let email = parsed.data.email;
+
+  if (demoRole) {
+    if (!demoLoginConfig.enabled) {
+      return {
+        success: false,
+        message: 'Login role demo sedang dinonaktifkan. Gunakan email kerja Anda.',
+      };
+    }
+
+    email = resolveDemoLoginEmail(demoRole, demoLoginConfig.emails) ?? undefined;
+    if (!email) {
+      return {
+        success: false,
+        message: 'Role demo tidak valid. Silakan pilih Admin, Supervisor, atau Sales.',
+      };
+    }
+  }
+
+  if (!email) {
+    return {
+      success: false,
+      message: 'Email kerja atau role demo wajib dipilih.',
+    };
+  }
+
   const supabase = await createSupabaseServerClient();
 
   // 2. Autentikasi kredensial melalui Supabase Auth
@@ -80,6 +113,14 @@ export async function loginWithEmailPasswordAction(
     return {
       success: false,
       message: 'Akun Anda berstatus nonaktif (Inactive). Hubungi Administrator FIM-Property.',
+    };
+  }
+
+  if (demoRole && !demoRoleMatchesProfile(demoRole, profile.system_role)) {
+    await supabase.auth.signOut();
+    return {
+      success: false,
+      message: 'Akun demo tidak sesuai dengan role yang dipilih. Hubungi Administrator.',
     };
   }
 

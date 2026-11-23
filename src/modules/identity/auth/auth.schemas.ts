@@ -24,20 +24,52 @@ export function sanitizeInternalRedirectPath(rawPath: string | undefined | null)
   return trimmed;
 }
 
-export const loginFormSchema = z.object({
-  email: z
+export const demoRoleSchema = z.enum(['ADMIN', 'SUPERVISOR', 'SALES']);
+
+const optionalEmailSchema = z.preprocess(
+  (value) => (value === '' || value === null ? undefined : value),
+  z
     .string({ error: 'Email wajib diisi.' })
     .trim()
     .toLowerCase()
-    .email('Format alamat email tidak valid.'),
-  password: z
-    .string({ error: 'Password wajib diisi.' })
-    .min(6, 'Password minimal terdiri dari 6 karakter.'),
-  redirectTo: z
-    .string()
+    .email('Format alamat email tidak valid.')
     .optional()
-    .default('/dashboard')
-    .transform((val) => sanitizeInternalRedirectPath(val)),
-});
+);
+
+const optionalDemoRoleSchema = z.preprocess(
+  (value) => (value === '' || value === null ? undefined : value),
+  demoRoleSchema.optional()
+);
+
+export const loginFormSchema = z
+  .object({
+    email: optionalEmailSchema,
+    demoRole: optionalDemoRoleSchema,
+    password: z
+      .string({ error: 'Password wajib diisi.' })
+      .min(6, 'Password minimal terdiri dari 6 karakter.'),
+    redirectTo: z
+      .string()
+      .optional()
+      .default('/dashboard')
+      .transform((val) => sanitizeInternalRedirectPath(val)),
+  })
+  .superRefine((data, ctx) => {
+    if (!data.email && !data.demoRole) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['email'],
+        message: 'Pilih role demo atau masukkan email kerja.',
+      });
+    }
+
+    if (data.email && data.demoRole) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['demoRole'],
+        message: 'Gunakan email kerja atau login demo, bukan keduanya.',
+      });
+    }
+  });
 
 export type LoginFormInput = z.infer<typeof loginFormSchema>;
