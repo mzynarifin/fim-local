@@ -4,6 +4,10 @@
 import 'server-only';
 import { z } from 'zod';
 import { getPublicEnv } from './client';
+import {
+  parseDemoLoginConfig,
+  type DemoLoginConfig,
+} from './demo-login-env';
 
 const serverOnlyEnvSchema = z.object({
   SUPABASE_SERVICE_ROLE_KEY: z
@@ -26,36 +30,7 @@ const supabaseAdminEnvSchema = z.object({
     .min(20, 'SUPABASE_SERVICE_ROLE_KEY wajib diisi di environment server.'),
 });
 
-const demoLoginEnvSchema = z.object({
-  DEMO_LOGIN_ENABLED: z
-    .enum(['true', 'false'])
-    .default(process.env.NODE_ENV === 'production' ? 'false' : 'true')
-    .transform((value) => value === 'true'),
-  DEMO_ADMIN_EMAIL: z
-    .string()
-    .email()
-    .default('ichsan.admin@fimproperty.local')
-    .transform((value) => value.trim().toLowerCase()),
-  DEMO_SUPERVISOR_EMAIL: z
-    .string()
-    .email()
-    .default('muzayin.spv@fimproperty.local')
-    .transform((value) => value.trim().toLowerCase()),
-  DEMO_SALES_EMAIL: z
-    .string()
-    .email()
-    .default('fariz.sales@fimproperty.local')
-    .transform((value) => value.trim().toLowerCase()),
-});
-
-export interface DemoLoginConfig {
-  enabled: boolean;
-  emails: {
-    ADMIN: string;
-    SUPERVISOR: string;
-    SALES: string;
-  };
-}
+export type { DemoLoginConfig } from './demo-login-env';
 
 export type ServerEnv = ReturnType<typeof getPublicEnv> & z.infer<typeof serverOnlyEnvSchema>;
 export type SupabaseAdminEnv = ReturnType<typeof getPublicEnv> &
@@ -70,30 +45,12 @@ export function getDemoLoginConfig(): DemoLoginConfig {
     return cachedDemoLoginConfig;
   }
 
-  const parsed = demoLoginEnvSchema.safeParse({
+  cachedDemoLoginConfig = parseDemoLoginConfig({
     DEMO_LOGIN_ENABLED: process.env.DEMO_LOGIN_ENABLED,
     DEMO_ADMIN_EMAIL: process.env.DEMO_ADMIN_EMAIL,
     DEMO_SUPERVISOR_EMAIL: process.env.DEMO_SUPERVISOR_EMAIL,
     DEMO_SALES_EMAIL: process.env.DEMO_SALES_EMAIL,
   });
-
-  if (!parsed.success) {
-    const formattedErrors = parsed.error.issues
-      .map((issue) => `${issue.path.join('.')}: ${issue.message}`)
-      .join('; ');
-    throw new Error(
-      `[DEMO_LOGIN_ENV_CONFIGURATION_ERROR] Konfigurasi login demo tidak valid: ${formattedErrors}`
-    );
-  }
-
-  cachedDemoLoginConfig = {
-    enabled: parsed.data.DEMO_LOGIN_ENABLED,
-    emails: {
-      ADMIN: parsed.data.DEMO_ADMIN_EMAIL,
-      SUPERVISOR: parsed.data.DEMO_SUPERVISOR_EMAIL,
-      SALES: parsed.data.DEMO_SALES_EMAIL,
-    },
-  };
 
   return cachedDemoLoginConfig;
 }

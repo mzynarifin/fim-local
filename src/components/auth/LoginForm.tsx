@@ -3,10 +3,11 @@
 
 'use client';
 
-import { useActionState, useState } from 'react';
+import { useActionState, useState, type FormEvent } from 'react';
 import { Loader2, LogIn } from 'lucide-react';
 import { loginWithEmailPasswordAction, type AuthActionResult } from '@/modules/identity/auth/auth.actions';
 import type { DemoLoginRole } from '@/modules/identity/auth/demo-login';
+import { getDemoRoleValidationMessage } from './demo-role-validation';
 
 interface LoginFormProps {
   redirectTo?: string;
@@ -50,13 +51,25 @@ export function LoginForm({
   );
   const [isDemoMode, setIsDemoMode] = useState(enableDemoLogin);
   const [selectedDemoRole, setSelectedDemoRole] = useState<DemoLoginRole | null>(null);
+  const [demoRoleError, setDemoRoleError] = useState<string | null>(null);
+
+  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+    const validationMessage = getDemoRoleValidationMessage(isDemoMode, selectedDemoRole);
+    if (validationMessage) {
+      event.preventDefault();
+      setDemoRoleError(validationMessage);
+      return;
+    }
+
+    setDemoRoleError(null);
+  };
 
   const selectedRoleLabel = DEMO_ROLE_OPTIONS.find(
     (option) => option.value === selectedDemoRole
   )?.label;
 
   return (
-    <form action={formAction} className="mt-6 space-y-5" noValidate>
+    <form action={formAction} onSubmit={handleSubmit} className="mt-6 space-y-5" noValidate>
       <input type="hidden" name="redirectTo" value={redirectTo} />
 
       {state.message && !state.success && (
@@ -82,6 +95,9 @@ export function LoginForm({
           <div
             role="radiogroup"
             aria-labelledby="demo-role-label"
+            aria-required="true"
+            aria-invalid={demoRoleError ? 'true' : undefined}
+            aria-describedby={demoRoleError ? 'demo-role-error' : undefined}
             className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-3"
           >
             {DEMO_ROLE_OPTIONS.map((option) => {
@@ -101,7 +117,10 @@ export function LoginForm({
                     name="demoRole"
                     value={option.value}
                     checked={isSelected}
-                    onChange={() => setSelectedDemoRole(option.value)}
+                    onChange={() => {
+                      setSelectedDemoRole(option.value);
+                      setDemoRoleError(null);
+                    }}
                     disabled={isPending}
                     className="sr-only"
                   />
@@ -115,6 +134,11 @@ export function LoginForm({
               );
             })}
           </div>
+          {demoRoleError && (
+            <p id="demo-role-error" role="alert" className="mt-1 text-xs text-[#DC2626]">
+              {demoRoleError}
+            </p>
+          )}
           <p className="mt-2 text-xs text-[#64748B]">
             Password demo yang sama digunakan untuk ketiga role.
           </p>

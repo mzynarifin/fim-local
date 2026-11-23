@@ -5,13 +5,13 @@
 
 import { redirect } from 'next/navigation';
 import { revalidatePath } from 'next/cache';
-import { createSupabaseServerClient } from '@/lib/supabase/server';
 import { getDemoLoginConfig } from '@/lib/env/server';
+import { createSupabaseServerClient } from '@/lib/supabase/server';
 import {
-  demoRoleMatchesProfile,
-  resolveDemoLoginEmail,
-} from './demo-login';
-import { loginFormSchema } from './auth.schemas';
+  loginWithEmailPasswordActionWithDependencies,
+  type LoginActionDependencies,
+  type LoginSupabaseClient,
+} from './auth.action-core';
 
 export interface AuthActionResult {
   success: boolean;
@@ -19,116 +19,26 @@ export interface AuthActionResult {
   fieldErrors?: Record<string, string[]>;
 }
 
+export type { LoginActionDependencies } from './auth.action-core';
+
 /**
  * Server Action untuk memproses login staf internal FIM-Property.
- * Memverifikasi kredensial ke Supabase Auth DAN memeriksa bahwa profil staf
- * terdaftar serta berstatus aktif (is_active = true).
+ * Verifikasi detail berada di auth.action-core agar alur dapat diuji tanpa
+ * mengimpor runtime server-only ke test runner.
  */
 export async function loginWithEmailPasswordAction(
-  _prevState: AuthActionResult | null,
+  prevState: AuthActionResult | null,
   formData: FormData
 ): Promise<AuthActionResult> {
-  // 1. Validasi input di sisi server dengan Zod
-  const rawInput = {
-    email: formData.get('email') || undefined,
-    demoRole: formData.get('demoRole') || undefined,
-    password: formData.get('password'),
-    redirectTo: formData.get('redirectTo') ?? '/dashboard',
+  const dependencies: LoginActionDependencies = {
+    createSupabaseServerClient: async () =>
+      (await createSupabaseServerClient()) as unknown as LoginSupabaseClient,
+    getDemoLoginConfig,
+    revalidatePath,
+    redirect,
   };
 
-  const parsed = loginFormSchema.safeParse(rawInput);
-
-  if (!parsed.success) {
-    return {
-      success: false,
-      message: 'Mohon periksa kembali email dan password yang Anda masukkan.',
-      fieldErrors: parsed.error.flatten().fieldErrors,
-    };
-  }
-
-  const { password, redirectTo, demoRole } = parsed.data;
-  const demoLoginConfig = getDemoLoginConfig();
-  let email = parsed.data.email;
-
-  if (demoRole) {
-    if (!demoLoginConfig.enabled) {
-      return {
-        success: false,
-        message: 'Login role demo sedang dinonaktifkan. Gunakan email kerja Anda.',
-      };
-    }
-
-    email = resolveDemoLoginEmail(demoRole, demoLoginConfig.emails) ?? undefined;
-    if (!email) {
-      return {
-        success: false,
-        message: 'Role demo tidak valid. Silakan pilih Admin, Supervisor, atau Sales.',
-      };
-    }
-  }
-
-  if (!email) {
-    return {
-      success: false,
-      message: 'Email kerja atau role demo wajib dipilih.',
-    };
-  }
-
-  const supabase = await createSupabaseServerClient();
-
-  // 2. Autentikasi kredensial melalui Supabase Auth
-  const { data: authData, error: signInError } = await supabase.auth.signInWithPassword({
-    email,
-    password,
-  });
-
-  if (signInError || !authData.user) {
-    return {
-      success: false,
-      message: 'Email atau password salah. Pastikan akun Anda telah terdaftar oleh Admin.',
-    };
-  }
-
-  // 3. Periksa keberadaan dan status keaktifan profil di tabel public.profiles
-  // Catatan: pol_profiles_select mengizinkan pengguna membaca baris id = auth.uid()
-  // agar pesan penolakan akun nonaktif dapat dibedakan dari profil yang belum terdaftar.
-  const { data: profile, error: profileError } = await supabase
-    .from('profiles')
-    .select('id, full_name, system_role, is_active')
-    .eq('id', authData.user.id)
-    .single();
-
-  if (profileError || !profile) {
-    // Jika tidak memiliki profil staf yang sah, segera hancurkan sesi
-    await supabase.auth.signOut();
-    return {
-      success: false,
-      message: 'Profil staf tidak ditemukan di database FIM-Property. Hubungi Administrator.',
-    };
-  }
-
-  if (!profile.is_active) {
-    // ATURAN BISNIS MODUL A & B: Staf berstatus Inactive langsung ditolak masuk
-    await supabase.auth.signOut();
-    return {
-      success: false,
-      message: 'Akun Anda berstatus nonaktif (Inactive). Hubungi Administrator FIM-Property.',
-    };
-  }
-
-  if (demoRole && !demoRoleMatchesProfile(demoRole, profile.system_role)) {
-    await supabase.auth.signOut();
-    return {
-      success: false,
-      message: 'Akun demo tidak sesuai dengan role yang dipilih. Hubungi Administrator.',
-    };
-  }
-
-  // 4. Untuk SUPERVISOR / SALES, pastikan juga keanggotaan tim aktif jika sudah ditugaskan;
-  // jika belum memiliki tim aktif, seluruh data tim terisolasi (0 baris) oleh RLS.
-  // Segarkan cache rute dan arahkan ke halaman tujuan.
-  revalidatePath('/', 'layout');
-  redirect(redirectTo);
+  return loginWithEmailPasswordActionWithDependencies(prevState, formData, dependencies);
 }
 
 /**

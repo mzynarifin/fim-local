@@ -58,7 +58,7 @@ export const loginFormSchema = z
     if (!data.email && !data.demoRole) {
       ctx.addIssue({
         code: 'custom',
-        path: ['email'],
+        path: ['demoRole'],
         message: 'Pilih role demo atau masukkan email kerja.',
       });
     }
