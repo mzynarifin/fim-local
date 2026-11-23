@@ -4,6 +4,7 @@
 import type { Metadata } from 'next';
 import { BrandLogo } from '@/components/layout/BrandLogo';
 import { LoginForm } from '@/components/auth/LoginForm';
+import { getDemoLoginConfig } from '@/lib/env/server';
 import { sanitizeInternalRedirectPath } from '@/modules/identity/auth/auth.schemas';
 
 export const dynamic = 'force-dynamic';
@@ -20,6 +21,7 @@ interface LoginPageProps {
 export default async function LoginPage({ searchParams }: LoginPageProps) {
   const params = await searchParams;
   const redirectTo = sanitizeInternalRedirectPath(params.redirectTo);
+  const demoLoginConfig = getDemoLoginConfig();
 
   return (
     <main className="flex min-h-screen flex-col items-center justify-between bg-[#F8FAFC]">
@@ -52,7 +54,10 @@ export default async function LoginPage({ searchParams }: LoginPageProps) {
             </div>
           )}
 
-          <LoginForm redirectTo={redirectTo} />
+          <LoginForm
+            redirectTo={redirectTo}
+            enableDemoLogin={demoLoginConfig.enabled}
+          />
         </div>
       </div>
 
