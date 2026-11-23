@@ -7,6 +7,7 @@ import { cn } from '@/lib/utils/cn';
 export interface BrandLogoProps {
   size?: 'sm' | 'md' | 'lg';
   className?: string;
+  priority?: boolean;
 }
 
 const SIZE_CLASSES: Record<'sm' | 'md' | 'lg', string> = {
@@ -15,7 +16,7 @@ const SIZE_CLASSES: Record<'sm' | 'md' | 'lg', string> = {
   lg: 'h-11 w-11 p-1.5',
 };
 
-export function BrandLogo({ size = 'sm', className }: BrandLogoProps) {
+export function BrandLogo({ size = 'sm', className, priority = false }: BrandLogoProps) {
   return (
     <div
       className={cn(
@@ -30,6 +31,7 @@ export function BrandLogo({ size = 'sm', className }: BrandLogoProps) {
         width={64}
         height={64}
         sizes="44px"
+        priority={priority}
         className="h-full w-full object-contain"
       />
     </div>

@@ -7,6 +7,10 @@ import { createSupabaseServerClient } from '@/lib/supabase/server';
 import { ToastProvider } from '@/components/ui/ToastProvider';
 import { AppShell } from '@/components/layout/AppShell';
 
+// Seluruh data di dalam shell bersifat per-user dan tidak boleh masuk cache
+// publik/CDN. Header private/no-store juga dipasang di proxy.ts.
+export const dynamic = 'force-dynamic';
+
 export default async function ProtectedLayout({
   children,
 }: {

@@ -521,26 +521,60 @@ async function seedIdentityAndTeams(
   const teamsRes = await supabase.from('teams').upsert(teamsPayload, { onConflict: 'id' });
   await assertNoError('Upsert teams', teamsRes);
 
-  // Upsert Team Memberships secara idempoten dengan menghormati CST-01 & CST-02
+  // Ambil membership aktif terlebih dahulu. Environment yang pernah disemai
+  // dengan UUID berbeda tetap harus bisa dipakai ulang tanpa menabrak partial
+  // unique index CST-01/CST-02.
+  const activeMembershipsRes = await supabase
+    .from('team_memberships')
+    .select('id, profile_id, team_id')
+    .in(
+      'profile_id',
+      STAFF_SPECS.filter((spec) => Boolean(spec.teamCode)).map(
+        (spec) => staffIdMap[spec.key]
+      )
+    )
+    .eq('is_active', true);
+  await assertNoError('Fetch active team_memberships', activeMembershipsRes);
+
+  const activeMembershipByProfile = new Map(
+    (activeMembershipsRes.data ?? []).map((membership) => [membership.profile_id, membership])
+  );
+
+  // Upsert Team Memberships secara idempoten dengan menghormati CST-01 & CST-02.
+  // Jika profile sudah memiliki membership aktif dengan UUID non-deterministik,
+  // update baris tersebut alih-alih mencoba INSERT baris kedua.
   for (const spec of STAFF_SPECS) {
     if (!spec.teamCode || !spec.membershipRole || !spec.membershipId) continue;
     const profileId = staffIdMap[spec.key];
     const teamId = TEAM_IDS[spec.teamCode];
 
-    const memRes = await supabase.from('team_memberships').upsert(
-      {
-        id: spec.membershipId,
-        team_id: teamId,
-        profile_id: profileId,
-        membership_role: spec.membershipRole,
-        is_active: true,
-        joined_at: isoDaysFromNow(-180),
-        left_at: null,
-        assigned_by: adminId,
-        notes: `Penempatan resmi ${spec.fullName} pada ${spec.teamCode}.`,
-      },
-      { onConflict: 'id' }
-    );
+    const membership = {
+      team_id: teamId,
+      profile_id: profileId,
+      membership_role: spec.membershipRole,
+      is_active: true,
+      joined_at: isoDaysFromNow(-180),
+      left_at: null,
+      assigned_by: adminId,
+      notes: `Penempatan resmi ${spec.fullName} pada ${spec.teamCode}.`,
+    };
+    const existingMembership = activeMembershipByProfile.get(profileId);
+
+    if (existingMembership && existingMembership.team_id !== teamId) {
+      console.info(
+        `   - Rekonsiliasi membership ${spec.email}: ` +
+          `${existingMembership.team_id} -> ${teamId}`
+      );
+    }
+
+    const memRes = existingMembership
+      ? await supabase
+          .from('team_memberships')
+          .update(membership)
+          .eq('id', existingMembership.id)
+      : await supabase
+          .from('team_memberships')
+          .upsert({ id: spec.membershipId, ...membership }, { onConflict: 'id' });
     await assertNoError(`Upsert team_membership ${spec.email}`, memRes);
   }
 

@@ -1,9 +1,17 @@
 // Lokasi: src/app/(auth)/login/page.tsx
 // Layer 2: Presentation Layer (Server Component Halaman Login)
 
+import type { Metadata } from 'next';
 import { BrandLogo } from '@/components/layout/BrandLogo';
 import { LoginForm } from '@/components/auth/LoginForm';
 import { sanitizeInternalRedirectPath } from '@/modules/identity/auth/auth.schemas';
+
+export const dynamic = 'force-dynamic';
+
+export const metadata: Metadata = {
+  title: 'Login Staf',
+  description: 'Login staf resmi ke sistem CRM internal PT FIM-Property.',
+};
 
 interface LoginPageProps {
   searchParams: Promise<{ redirectTo?: string; reason?: string }>;
@@ -19,7 +27,7 @@ export default async function LoginPage({ searchParams }: LoginPageProps) {
         <div className="w-full max-w-md rounded-xl border border-[#E2E8F0] bg-white p-8 shadow-xs">
           <div className="border-b border-[#E2E8F0] pb-5">
             <div className="flex items-center gap-3">
-              <BrandLogo size="lg" />
+              <BrandLogo size="lg" priority />
               <div>
                 <h1 className="text-xl font-bold tracking-tight text-[#0F172A]">
                   FIM-Property CRM

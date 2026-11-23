@@ -235,6 +235,8 @@ export function DocumentPreviewContent({
               <img
                 src={signedUrl}
                 alt={title ?? fileName}
+                loading="lazy"
+                decoding="async"
                 className="max-h-[396px] w-auto rounded object-contain"
               />
             </div>

@@ -7,6 +7,13 @@ import { getPublicEnv } from '@/lib/env/client';
 
 const PUBLIC_ROUTES = ['/login', '/auth/callback'];
 
+function markPrivate(response: NextResponse): NextResponse {
+  response.headers.set('Cache-Control', 'private, no-store, max-age=0, must-revalidate');
+  const vary = response.headers.get('Vary');
+  response.headers.set('Vary', vary ? `${vary}, Cookie` : 'Cookie');
+  return response;
+}
+
 function isHttpsProxyRequest(request: NextRequest): boolean {
   const forwardedProto = request.headers.get('x-forwarded-proto') ?? '';
   const origin = request.headers.get('origin') ?? '';
@@ -32,17 +39,17 @@ export async function proxy(request: NextRequest) {
     const cronSecret = process.env.CRON_SECRET;
 
     if (!cronSecret || cronSecret.length < 32 || authHeader !== `Bearer ${cronSecret}`) {
-      return NextResponse.json(
+      return markPrivate(NextResponse.json(
         {
           success: false,
           error: 'UNAUTHORIZED_CRON_ACCESS',
           message: 'Token otorisasi Cron tidak valid atau tidak ditemukan.',
         },
         { status: 401 }
-      );
+      ));
     }
 
-    return NextResponse.next();
+    return markPrivate(NextResponse.next());
   }
 
   // 2. Inisialisasi Response & Penyegaran Sesi Cookie Supabase SSR
@@ -107,7 +114,7 @@ export async function proxy(request: NextRequest) {
     if (pathname !== '/') {
       loginUrl.searchParams.set('redirectTo', pathname);
     }
-    return NextResponse.redirect(loginUrl);
+    return markPrivate(NextResponse.redirect(loginUrl));
   }
 
   // 4. Redirect pengguna yang sudah login dari halaman /login atau '/' ke /dashboard
@@ -120,10 +127,10 @@ export async function proxy(request: NextRequest) {
   if (user && (pathname === '/login' || pathname === '/') && !hasAuthFallbackReason) {
     const dashboardUrl = request.nextUrl.clone();
     dashboardUrl.pathname = '/dashboard';
-    return NextResponse.redirect(dashboardUrl);
+    return markPrivate(NextResponse.redirect(dashboardUrl));
   }
 
-  return supabaseResponse;
+  return markPrivate(supabaseResponse);
 }
 
 export const config = {
@@ -131,6 +138,6 @@ export const config = {
     /*
      * Cocokkan seluruh request path kecuali file statis internal Next.js dan aset gambar:
      */
-    '/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico)$).*)',
+    '/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp|avif|ico|css|js|mjs|map|txt|xml|json|webmanifest|woff|woff2|ttf|otf)$).*)',
   ],
 };
