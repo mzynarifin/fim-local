@@ -39,6 +39,9 @@ supabase/.temp
 # Superpowers execution ledgers and task artifacts
 /.superpowers/
 
+# Local git worktrees
+/.worktrees/
+
 # OS & Editor Files
 .DS_Store
 *.pem
