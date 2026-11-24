@@ -87,29 +87,29 @@
 - Modify: `docs/superpowers/specs/2026-11-24-route-navigation-performance-design.md` only if implementation findings require a design correction.
 - Modify: `docs/superpowers/plans/2026-11-24-route-navigation-performance.md` to mark completed steps during execution.
 
-- [ ] **Step 1: Run the complete test suite**
+- [x] **Step 1: Run the complete test suite**
 
   Run: `npm.cmd test`
 
   Expected: all existing and new tests pass with exit code 0.
 
-- [ ] **Step 2: Run lint**
+- [x] **Step 2: Run lint**
 
   Run: `npm.cmd run lint`
 
   Expected: exit code 0 with no lint errors.
 
-- [ ] **Step 3: Build production output**
+- [x] **Step 3: Build production output**
 
   Run: `npm.cmd run build`
 
   Expected: Next.js production build completes successfully and all existing routes remain listed.
 
-- [ ] **Step 4: Smoke check the production server**
+- [x] **Step 4: Smoke check the production server**
 
   Run the production server on an available local port and request `/login` with `Invoke-WebRequest`; confirm HTTP 200 and that the response is served by the production build. If Lighthouse remains unavailable because the environment cannot install it, report that limitation instead of adding a permanent dependency.
 
-- [ ] **Step 5: Inspect the final diff and report evidence**
+- [x] **Step 5: Inspect the final diff and report evidence**
 
   Run: `git diff --check` and `git status --short`
 
