@@ -36,21 +36,21 @@
 **Interfaces:**
 - Produces: `createIntentPrefetcher(prefetch: (href: string) => void): (href: string) => void`
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
   Add a Node test named `prefetches each route only once across repeated intent events` that calls the returned callback with `/leads`, `/leads`, and `/catalog`, then asserts the injected callback received exactly `['/leads', '/catalog']`.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
   Run: `npm.cmd test -- src/lib/navigation/intent-prefetch.test.ts`
 
   Expected: FAIL because `src/lib/navigation/intent-prefetch.ts` does not yet export `createIntentPrefetcher`.
 
-- [ ] **Step 3: Implement the minimal helper**
+- [x] **Step 3: Implement the minimal helper**
 
   Implement `createIntentPrefetcher` with a private `Set<string>`; invoke the injected callback only for the first occurrence of each non-duplicated `href`.
 
-- [ ] **Step 4: Run test to verify it passes**
+- [x] **Step 4: Run test to verify it passes**
 
   Run: `npm.cmd test -- src/lib/navigation/intent-prefetch.test.ts`
 
