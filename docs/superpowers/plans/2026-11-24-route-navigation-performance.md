@@ -61,19 +61,21 @@
 **Files:**
 - Modify: `src/components/layout/AppSidebar.tsx`
 - Modify: `src/components/layout/AppTopbar.tsx`
+- Modify: `src/lib/navigation/intent-prefetch.ts`
+- Modify: `src/lib/navigation/intent-prefetch.test.ts`
 
 **Interfaces:**
 - Consumes: `createIntentPrefetcher` from `@/lib/navigation/intent-prefetch`.
 
-- [ ] **Step 1: Add the helper to both client components**
+- [x] **Step 1: Add the helper to both client components**
 
   Replace the local `Set`/callback implementation in each component with one memoized `createIntentPrefetcher` instance that delegates to `router.prefetch`.
 
-- [ ] **Step 2: Add pointer intent handlers to existing navigational links**
+- [x] **Step 2: Add pointer intent handlers to existing navigational links**
 
   On every Sidebar and Topbar link that currently has `prefetch={false}` plus mouse/focus intent prefetch, use `onPointerEnter` and add `onPointerDown`, while preserving `onFocus`, `onClick`, `prefetch={false}`, hrefs, role filtering, and drawer close behavior.
 
-- [ ] **Step 3: Run focused static verification**
+- [x] **Step 3: Run focused static verification**
 
   Run: `npm.cmd run typecheck`
 

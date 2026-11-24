@@ -8,6 +8,10 @@ import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { BrandLogo } from './BrandLogo';
 import {
+  createIntentPrefetchHandlers,
+  createIntentPrefetcher,
+} from '@/lib/navigation/intent-prefetch';
+import {
   Building2,
   LayoutDashboard,
   Users,
@@ -62,13 +66,13 @@ export function AppSidebar({
 }: AppSidebarProps) {
   const pathname = usePathname();
   const router = useRouter();
-  const prefetchedHrefs = React.useRef(new Set<string>());
-
-  const prefetchOnIntent = (href: string) => {
-    if (prefetchedHrefs.current.has(href)) return;
-    prefetchedHrefs.current.add(href);
-    void router.prefetch(href);
-  };
+  const prefetchOnIntent = React.useMemo(
+    () =>
+      createIntentPrefetcher((href) => {
+        void router.prefetch(href);
+      }),
+    [router]
+  );
 
   const navGroups: NavGroupConfig[] = [
     {
@@ -195,8 +199,7 @@ export function AppSidebar({
         <Link
           href="/dashboard"
           prefetch={false}
-          onMouseEnter={() => prefetchOnIntent('/dashboard')}
-          onFocus={() => prefetchOnIntent('/dashboard')}
+          {...createIntentPrefetchHandlers('/dashboard', prefetchOnIntent)}
           onClick={onCloseMobile}
           className="flex min-w-0 items-center gap-3"
         >
@@ -259,8 +262,7 @@ export function AppSidebar({
                       <Link
                         href={item.href}
                         prefetch={false}
-                        onMouseEnter={() => prefetchOnIntent(item.href)}
-                        onFocus={() => prefetchOnIntent(item.href)}
+                        {...createIntentPrefetchHandlers(item.href, prefetchOnIntent)}
                         onClick={onCloseMobile}
                         title={collapsedMode ? item.label : undefined}
                         className={`group relative flex items-center justify-between rounded-md px-3 py-2 text-[13px] transition-colors ${
@@ -323,8 +325,7 @@ export function AppSidebar({
                 <Link
                   href={item.href}
                   prefetch={false}
-                  onMouseEnter={() => prefetchOnIntent(item.href)}
-                  onFocus={() => prefetchOnIntent(item.href)}
+                  {...createIntentPrefetchHandlers(item.href, prefetchOnIntent)}
                   onClick={onCloseMobile}
                   title={collapsedMode ? item.label : undefined}
                   className={`group relative flex items-center justify-between rounded-md px-3 py-2 text-[13px] transition-colors ${

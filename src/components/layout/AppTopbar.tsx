@@ -17,6 +17,10 @@ import type { AuthenticatedUserContext } from '@/types/database.types';
 import { getInitials } from '@/lib/utils/format';
 import { logoutAction } from '@/modules/identity/auth/auth.actions';
 import { Button } from '@/components/ui/Button';
+import {
+  createIntentPrefetchHandlers,
+  createIntentPrefetcher,
+} from '@/lib/navigation/intent-prefetch';
 
 export interface AppTopbarProps {
   user: AuthenticatedUserContext;
@@ -47,13 +51,13 @@ export function AppTopbar({
 }: AppTopbarProps) {
   const pathname = usePathname();
   const router = useRouter();
-  const prefetchedHrefs = React.useRef(new Set<string>());
-
-  const prefetchOnIntent = (href: string) => {
-    if (prefetchedHrefs.current.has(href)) return;
-    prefetchedHrefs.current.add(href);
-    void router.prefetch(href);
-  };
+  const prefetchOnIntent = React.useMemo(
+    () =>
+      createIntentPrefetcher((href) => {
+        void router.prefetch(href);
+      }),
+    [router]
+  );
 
   const resolvePageLabel = () => {
     if (pathname === '/reports' && user.systemRole === 'SUPERVISOR') {
@@ -130,8 +134,7 @@ export function AppTopbar({
         <Link
           href="/notifications"
           prefetch={false}
-          onMouseEnter={() => prefetchOnIntent('/notifications')}
-          onFocus={() => prefetchOnIntent('/notifications')}
+          {...createIntentPrefetchHandlers('/notifications', prefetchOnIntent)}
           className="relative inline-flex h-9 w-9 items-center justify-center rounded-md border border-[#E2E8F0] bg-white text-[#475569] transition-colors hover:bg-[#F8FAFC] hover:text-[#0F172A]"
           aria-label="Pusat Notifikasi"
           title="Pusat Notifikasi"
@@ -149,8 +152,7 @@ export function AppTopbar({
           <Link
             href="/profile"
             prefetch={false}
-            onMouseEnter={() => prefetchOnIntent('/profile')}
-            onFocus={() => prefetchOnIntent('/profile')}
+            {...createIntentPrefetchHandlers('/profile', prefetchOnIntent)}
             className="flex items-center gap-2.5 rounded-md px-2 py-1 transition-colors hover:bg-[#F8FAFC]"
             title="Lihat & Ubah Profil Saya"
           >
