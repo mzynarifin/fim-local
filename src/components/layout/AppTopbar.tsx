@@ -3,7 +3,6 @@
 
 'use client';
 
-import React from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import {
@@ -17,15 +16,13 @@ import type { AuthenticatedUserContext } from '@/types/database.types';
 import { getInitials } from '@/lib/utils/format';
 import { logoutAction } from '@/modules/identity/auth/auth.actions';
 import { Button } from '@/components/ui/Button';
-import {
-  createIntentPrefetchHandlers,
-  createIntentPrefetcher,
-} from '@/lib/navigation/intent-prefetch';
+import { createIntentPrefetchHandlers } from '@/lib/navigation/intent-prefetch';
 
 export interface AppTopbarProps {
   user: AuthenticatedUserContext;
   unreadNotificationsCount: number;
   onOpenMobileSidebar: () => void;
+  prefetchRoute: (href: string) => void;
 }
 
 const ROUTE_TITLES: Record<string, string> = {
@@ -40,6 +37,7 @@ const ROUTE_TITLES: Record<string, string> = {
   '/reports': 'Laporan Eksekutif',
   '/admin/users': 'Manajemen Pengguna',
   '/admin/teams': 'Manajemen Tim',
+  '/admin/finance': 'Keuangan & Komisi',
   '/notifications': 'Notifikasi',
   '/profile': 'Profil Saya',
 };
@@ -48,16 +46,10 @@ export function AppTopbar({
   user,
   unreadNotificationsCount,
   onOpenMobileSidebar,
+  prefetchRoute,
 }: AppTopbarProps) {
   const pathname = usePathname();
   const router = useRouter();
-  const prefetchOnIntent = React.useMemo(
-    () =>
-      createIntentPrefetcher((href) => {
-        void router.prefetch(href);
-      }),
-    [router]
-  );
 
   const resolvePageLabel = () => {
     if (pathname === '/reports' && user.systemRole === 'SUPERVISOR') {
@@ -134,7 +126,7 @@ export function AppTopbar({
         <Link
           href="/notifications"
           prefetch={false}
-          {...createIntentPrefetchHandlers('/notifications', prefetchOnIntent)}
+          {...createIntentPrefetchHandlers('/notifications', prefetchRoute)}
           className="relative inline-flex h-9 w-9 items-center justify-center rounded-md border border-[#E2E8F0] bg-white text-[#475569] transition-colors hover:bg-[#F8FAFC] hover:text-[#0F172A]"
           aria-label="Pusat Notifikasi"
           title="Pusat Notifikasi"
@@ -152,7 +144,7 @@ export function AppTopbar({
           <Link
             href="/profile"
             prefetch={false}
-            {...createIntentPrefetchHandlers('/profile', prefetchOnIntent)}
+            {...createIntentPrefetchHandlers('/profile', prefetchRoute)}
             className="flex items-center gap-2.5 rounded-md px-2 py-1 transition-colors hover:bg-[#F8FAFC]"
             title="Lihat & Ubah Profil Saya"
           >

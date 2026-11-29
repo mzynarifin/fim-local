@@ -3,7 +3,7 @@
 
 'use client';
 
-import React, { useState } from 'react';
+import { useState } from 'react';
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import {
@@ -554,7 +554,7 @@ export function KprDetailClient({
 
             <div className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] p-3">
               <p className="text-[11px] font-medium text-[#64748B]">
-                Plafon Disetujui (SP3K)
+                Plafon KPR Konsumen (SP3K)
               </p>
               <p className="mt-1 font-mono text-sm font-bold text-[#047857] tabular-nums">
                 {kpr.approvedLoanAmount !== null
@@ -826,7 +826,7 @@ export function KprDetailClient({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <p className="text-xs font-semibold text-[#0F172A]">
-                      Realisasi Pencairan Plafon Bank
+                      Monitoring Pencairan KPR Konsumen
                     </p>
                     <p className="mt-0.5 text-[11px] text-[#64748B]">
                       {kpr.approvedLoanAmount !== null
@@ -858,7 +858,7 @@ export function KprDetailClient({
 
                 <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-4">
                   <div className="rounded-md border border-[#E2E8F0] bg-white p-3">
-                    <p className="text-[11px] text-[#64748B]">Plafon Disetujui</p>
+                    <p className="text-[11px] text-[#64748B]">Plafon KPR Konsumen</p>
                     <p className="mt-1 font-mono text-xs font-bold text-[#0F172A] tabular-nums">
                       {formatRupiah(approvedPlafond)}
                     </p>

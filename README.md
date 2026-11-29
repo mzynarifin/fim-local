@@ -1,20 +1,25 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
-</div>
+# FIM Property CRM
 
-# Run and deploy your AI Studio app
+CRM internal berbasis Next.js dengan PostgreSQL lokal murni. Backend runtime memakai `pg`, autentikasi lokal berbasis session cookie, dan dokumen privat disimpan di filesystem di luar `public/`.
 
-This contains everything you need to run your app locally.
+## Menjalankan lokal
 
-View your app in AI Studio: https://ai.studio/apps/144d715f-ddd7-446a-af92-95f50c8ce29f
+1. Siapkan PostgreSQL dan jalankan [`database/bootstrap-local.sql`](database/bootstrap-local.sql) melalui pgAdmin4 sebagai user `postgres`.
+2. Salin `.env.example` menjadi `.env.local`, lalu sesuaikan password koneksi PostgreSQL dan `CRON_SECRET`.
+3. Install dependency: `npm install`.
+4. Jalankan migrasi: `npm run db:migrate`.
+5. Jalankan data demo: `npm run db:seed:local`.
+6. Jalankan aplikasi: `npm run dev`.
 
-## Run Locally
+Panduan lengkap pgAdmin4, hak role, troubleshooting, dan pengujian ada di [`docs/local-postgresql-pgadmin4.md`](docs/local-postgresql-pgadmin4.md).
 
-**Prerequisites:**  Node.js
+## Verifikasi
 
+```text
+npm test
+npm run typecheck
+npm run lint
+npm run build
+```
 
-1. Install dependencies:
-   `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
-   `npm run dev`
+Seeder lokal aman dijalankan ulang; password demo diambil dari `SEED_DEMO_PASSWORD`.

@@ -1,10 +1,9 @@
 // Lokasi: src/app/(protected)/profile/page.tsx
 // Server Component Halaman Profil Saya (/profile)
 
-import React from 'react';
 import { Building2, Mail, Phone, Shield, Users } from 'lucide-react';
 import { requirePageAuth } from '@/modules/identity/auth/auth.guards';
-import { createSupabaseServerClient } from '@/lib/supabase/server';
+import { ProfilesService } from '@/modules/identity/profiles/profiles.service';
 import { getInitials, formatDateTimeID } from '@/lib/utils/format';
 import {
   Card,
@@ -19,13 +18,7 @@ export const dynamic = 'force-dynamic';
 
 export default async function ProfilePage() {
   const user = await requirePageAuth(['ADMIN', 'SUPERVISOR', 'SALES']);
-  const supabase = await createSupabaseServerClient();
-
-  const { data: profile } = await supabase
-    .from('profiles')
-    .select('id, full_name, email, phone, system_role, is_active, created_at, updated_at')
-    .eq('id', user.userId)
-    .single();
+  const profile = await ProfilesService.getOwnProfile(user);
 
   const fullName = profile?.full_name ?? user.fullName;
   const phone = profile?.phone ?? '-';

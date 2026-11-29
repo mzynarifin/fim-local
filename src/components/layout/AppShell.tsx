@@ -4,9 +4,11 @@
 'use client';
 
 import React, { useState } from 'react';
+import { usePathname, useRouter } from 'next/navigation';
 import type { AuthenticatedUserContext } from '@/types/database.types';
 import { AppSidebar } from './AppSidebar';
 import { AppTopbar } from './AppTopbar';
+import { createIntentPrefetcher } from '@/lib/navigation/intent-prefetch';
 
 export interface AppShellProps {
   user: AuthenticatedUserContext;
@@ -23,6 +25,18 @@ export function AppShell({
 }: AppShellProps) {
   const [isCollapsed, setIsCollapsed] = useState(false);
   const [isMobileOpen, setIsMobileOpen] = useState(false);
+  const pathname = usePathname();
+  const router = useRouter();
+  const prefetchRoute = React.useMemo(
+    () =>
+      createIntentPrefetcher(
+        (href) => {
+          void router.prefetch(href);
+        },
+        pathname
+      ),
+    [pathname, router]
+  );
 
   return (
     <div className="flex min-h-screen w-full bg-[#F8FAFC] text-[#0F172A]">
@@ -34,6 +48,7 @@ export function AppShell({
         onToggleCollapse={() => setIsCollapsed((prev) => !prev)}
         isMobileOpen={isMobileOpen}
         onCloseMobile={() => setIsMobileOpen(false)}
+        prefetchRoute={prefetchRoute}
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
@@ -41,6 +56,7 @@ export function AppShell({
           user={user}
           unreadNotificationsCount={unreadNotificationsCount}
           onOpenMobileSidebar={() => setIsMobileOpen(true)}
+          prefetchRoute={prefetchRoute}
         />
 
         <main className="mx-auto w-full max-w-[1600px] flex-1 p-4 md:p-6">

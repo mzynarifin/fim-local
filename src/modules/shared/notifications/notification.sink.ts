@@ -2,7 +2,8 @@
 // Level Topologis: L0 (Core Infrastructure — Non-Blocking Notification Sink)
 
 import 'server-only';
-import { createSupabaseAdminClient } from '@/lib/supabase/admin';
+import { getDbAdminPool } from '@/lib/db/pool';
+import { withSystemTransaction } from '@/lib/db/transaction';
 import { serverLogger } from '@/lib/logger/server-logger';
 import type { NotificationType } from '@/types/database.types';
 
@@ -39,29 +40,32 @@ export const NotificationSink = {
     }
 
     try {
-      const supabaseAdmin = createSupabaseAdminClient();
-      const rows = list.map((item) => ({
-        recipient_user_id: item.recipientUserId,
-        notification_type: item.notificationType,
-        title: item.title,
-        description: item.description,
-        reference_type: item.referenceType,
-        reference_id: item.referenceId,
-        deduplication_key: item.deduplicationKey,
-      }));
+      const values = list.flatMap((item) => [
+        item.recipientUserId,
+        item.notificationType,
+        item.title,
+        item.description,
+        item.referenceType,
+        item.referenceId,
+        item.deduplicationKey,
+      ]);
+      const placeholders = list
+        .map((_, index) => {
+          const offset = index * 7;
+          return `($${offset + 1}, $${offset + 2}, $${offset + 3}, $${offset + 4}, $${offset + 5}, $${offset + 6}, $${offset + 7})`;
+        })
+        .join(', ');
 
-      const { error } = await supabaseAdmin.from('notifications').upsert(rows, {
-        onConflict: 'recipient_user_id,deduplication_key',
-        ignoreDuplicates: true,
-      });
-
-      if (error) {
-        serverLogger.warn('Failed to insert direct notifications (non-blocking)', {
-          module: 'NotificationSink',
-          action: 'publishDirectSafe',
-          metadata: { error: error.message, count: rows.length },
-        });
-      }
+      await withSystemTransaction(getDbAdminPool(), (db) =>
+        db.query(
+          `INSERT INTO public.notifications
+             (recipient_user_id, notification_type, title, description,
+              reference_type, reference_id, deduplication_key)
+           VALUES ${placeholders}
+           ON CONFLICT (recipient_user_id, deduplication_key) DO NOTHING`,
+          values
+        )
+      );
     } catch (err) {
       serverLogger.warn('Unexpected error in NotificationSink.publishDirectSafe', {
         module: 'NotificationSink',

@@ -3,7 +3,7 @@
 
 import 'server-only';
 import { redirect } from 'next/navigation';
-import { requireAuthContext } from '@/lib/supabase/server';
+import { requireAuthContext } from '@/lib/auth/server';
 import type { AuthenticatedUserContext, SystemRole } from '@/types/database.types';
 
 export class AuthorizationError extends Error {

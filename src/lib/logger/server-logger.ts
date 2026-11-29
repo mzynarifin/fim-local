@@ -26,7 +26,6 @@ const SENSITIVE_KEYS = new Set([
   'authorization',
   'cron_secret',
   'service_role_key',
-  'supabase_service_role_key',
 ]);
 
 /**

@@ -1,8 +1,9 @@
 // Lokasi: src/modules/catalog/pricing-promotions/pricing.orchestrator.ts
-// Level Topologis: L10 (Use-Case Orchestrator — Mengoordinasikan F[L3], G-Core[L4], I-UseCase[L7], Q-Sink[L0], U-Sink[L0])
+// Orkestrator perubahan harga katalog berbasis PostgreSQL lokal.
 
 import 'server-only';
-import { createSupabaseServerClient } from '@/lib/supabase/server';
+import { getDbPool } from '@/lib/db/pool';
+import { withDatabaseUser } from '@/lib/db/transaction';
 import { AppError, translateDatabaseOrRpcError } from '@/lib/errors/app-error';
 import { AuditSink } from '@/modules/shared/audit/audit.sink';
 import { NotificationSink } from '@/modules/shared/notifications/notification.sink';
@@ -16,62 +17,68 @@ export const PricingUpdateOrchestrator = {
     actor: AuthenticatedUserContext,
     input: z.infer<typeof updateUnitCatalogPriceSchema>
   ) {
-    const supabase = await createSupabaseServerClient();
+    let result: {
+      unit: { id: string; project_id: string; unit_code: string; catalog_price: number | string };
+      oldPrice: number;
+      history: { id: string };
+      interestedLeads: Array<{ id: string; assigned_sales_id: string }>;
+    };
 
-    // 1. Ambil data unit saat ini
-    const { data: unit, error: unitErr } = await supabase
-      .from('units')
-      .select('id, project_id, property_type_id, unit_code, catalog_price, status')
-      .eq('id', input.unitId)
-      .single();
+    try {
+      result = await withDatabaseUser(getDbPool(), actor.userId, async (db) => {
+        const unitResult = await db.query<{
+          id: string;
+          project_id: string;
+          unit_code: string;
+          catalog_price: number | string;
+        }>(
+          `SELECT id, project_id, unit_code, catalog_price
+           FROM public.units WHERE id = $1`,
+          [input.unitId]
+        );
+        const unit = unitResult.rows[0];
+        if (!unit) throw new Error('UNIT_NOT_FOUND');
 
-    if (unitErr || !unit) {
-      throw translateDatabaseOrRpcError(unitErr);
-    }
+        const oldPrice = Number(unit.catalog_price);
+        if (oldPrice === input.newPrice) {
+          throw new AppError({
+            message: 'Harga katalog baru tidak boleh sama persis dengan harga katalog sebelumnya.',
+            category: 'VALIDATION_ERROR',
+            code: 'UNCHANGED_CATALOG_PRICE',
+            statusCode: 400,
+          });
+        }
 
-    const oldPrice = Number(unit.catalog_price);
-    if (oldPrice === input.newPrice) {
-      throw new AppError({
-        message: 'Harga katalog baru tidak boleh sama persis dengan harga katalog sebelumnya.',
-        category: 'VALIDATION_ERROR',
-        code: 'UNCHANGED_CATALOG_PRICE',
-        statusCode: 400,
+        await db.query(
+          `UPDATE public.units
+           SET catalog_price = $2, updated_at = CURRENT_TIMESTAMP
+           WHERE id = $1`,
+          [unit.id, input.newPrice]
+        );
+        const historyResult = await db.query<{ id: string }>(
+          `INSERT INTO public.unit_price_histories
+             (unit_id, old_price, new_price, reason, changed_by)
+           VALUES ($1, $2, $3, $4, $5)
+           RETURNING id`,
+          [unit.id, oldPrice, input.newPrice, input.reason, actor.userId]
+        );
+        const history = historyResult.rows[0];
+        if (!history) throw new Error('PRICE_HISTORY_CREATION_FAILED');
+
+        const leadsResult = await db.query<{ id: string; assigned_sales_id: string }>(
+          `SELECT id, assigned_sales_id
+           FROM public.leads
+           WHERE preferred_project_id = $1
+             AND pipeline_stage NOT IN ('BOOKING', 'PAYMENT_KPR_PROCESS', 'CLOSED_WON', 'CLOSED_LOST')`,
+          [unit.project_id]
+        );
+        return { unit, oldPrice, history, interestedLeads: leadsResult.rows };
       });
+    } catch (error) {
+      throw translateDatabaseOrRpcError(error);
     }
 
-    // 2. Perbarui harga katalog pada tabel units (Catatan: Tabel bookings TIDAK disentuh — BR-07 Price Freeze!)
-    const { error: updateErr } = await supabase
-      .from('units')
-      .update({ catalog_price: input.newPrice })
-      .eq('id', unit.id);
-
-    if (updateErr) {
-      throw translateDatabaseOrRpcError(updateErr);
-    }
-
-    // 3. Catat ke tabel riwayat unit_price_histories (BR-03)
-    const { data: history, error: histErr } = await supabase
-      .from('unit_price_histories')
-      .insert({
-        unit_id: unit.id,
-        old_price: oldPrice,
-        new_price: input.newPrice,
-        reason: input.reason,
-        changed_by: actor.userId,
-      })
-      .select('*')
-      .single();
-
-    if (histErr || !history) {
-      // Compensating restore harga katalog agar tidak ada perubahan harga tanpa riwayat BR-03
-      await supabase
-        .from('units')
-        .update({ catalog_price: oldPrice })
-        .eq('id', unit.id);
-      throw translateDatabaseOrRpcError(histErr);
-    }
-
-    // 4. Catat ke Audit Log
+    const { unit, oldPrice, history, interestedLeads } = result;
     await AuditSink.record({
       actorUserId: actor.userId,
       actorRole: actor.systemRole,
@@ -83,19 +90,7 @@ export const PricingUpdateOrchestrator = {
       reason: input.reason,
     });
 
-    // 5. Cari Lead aktif (yang belum masuk tahap Booking/Closed) yang meminati proyek ini
-    const { data: interestedLeads, error: leadsErr } = await supabase
-      .from('leads')
-      .select('id, full_name, assigned_sales_id')
-      .eq('preferred_project_id', unit.project_id)
-      .not('pipeline_stage', 'in', '("BOOKING","PAYMENT_KPR_PROCESS","CLOSED_WON","CLOSED_LOST")');
-
-    if (leadsErr) {
-      throw translateDatabaseOrRpcError(leadsErr);
-    }
-
-    if (interestedLeads && interestedLeads.length > 0) {
-      // 5a. Hitung ulang skor Budget Compatibility untuk masing-masing Lead
+    if (interestedLeads.length > 0) {
       for (const lead of interestedLeads) {
         await ProspectScoringUseCase.recalculateAndPersistForLead(
           lead.id,
@@ -103,11 +98,9 @@ export const PricingUpdateOrchestrator = {
         );
       }
 
-      // 5b. Kirim notifikasi perubahan harga ke Sales penanggung jawab (Idempotent via CST-12)
       const uniqueSalesIds = Array.from(
-        new Set(interestedLeads.map((l) => l.assigned_sales_id))
+        new Set(interestedLeads.map((lead) => lead.assigned_sales_id))
       );
-
       await NotificationSink.publishDirectSafe(
         uniqueSalesIds.map((salesId) => ({
           recipientUserId: salesId,

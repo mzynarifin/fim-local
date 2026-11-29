@@ -3,11 +3,11 @@
 
 'use server';
 
-import { createSupabaseServerClient } from '@/lib/supabase/server';
+import { getDbPool } from '@/lib/db/pool';
+import { withDatabaseUser } from '@/lib/db/transaction';
 import {
   AppError,
   executeSafeServerAction,
-  translateDatabaseOrRpcError,
   type ActionResult,
 } from '@/lib/errors/app-error';
 import { requireActionAuth } from '@/modules/identity/auth/auth.guards';
@@ -73,7 +73,7 @@ export async function listBookingDocumentsMetadataAction(
   return executeSafeServerAction(
     { module: 'documents', action: 'listBookingDocumentsMetadataAction' },
     async () => {
-      await requireActionAuth(['ADMIN', 'SUPERVISOR', 'SALES']);
+      const actor = await requireActionAuth(['ADMIN', 'SUPERVISOR', 'SALES']);
 
       if (!isValidUuid(bookingId)) {
         throw new AppError({
@@ -84,68 +84,66 @@ export async function listBookingDocumentsMetadataAction(
         });
       }
 
-      const supabase = await createSupabaseServerClient();
+      const data = await withDatabaseUser(getDbPool(), actor.userId, async (db) => {
+        const paymentRecords = await db.query<BookingDocumentsMetadata['paymentProofs'] extends Array<infer T> ? T : never>(
+          `SELECT id, reference_number, paid_amount, payment_date, proof_file_path,
+                  proof_file_name, verification_status, submitted_at
+           FROM public.payment_records
+           WHERE booking_id = $1 ORDER BY submitted_at DESC`,
+          [bookingId]
+        );
+        const kprApplication = await db.query<{
+          id: string;
+          application_status: string;
+          current_stage: string;
+        }>(
+          `SELECT id, application_status, current_stage
+           FROM public.kpr_applications WHERE booking_id = $1 LIMIT 1`,
+          [bookingId]
+        );
+        const kprDocuments = await db.query<BookingDocumentsMetadata['kprDocuments'][number]>(
+          `SELECT d.id, d.document_name, d.is_mandatory, d.status, d.file_path,
+                  d.file_name, d.uploaded_at, d.verified_at, d.verification_notes
+           FROM public.kpr_documents d
+           INNER JOIN public.kpr_applications k ON k.id = d.kpr_application_id
+           WHERE k.booking_id = $1 ORDER BY d.document_name ASC`,
+          [bookingId]
+        );
+        const kprDisbursements = await db.query<BookingDocumentsMetadata['kprDisbursementProofs'][number]>(
+          `SELECT d.id, d.tranche_type, d.sequence_number, d.disbursement_reference,
+                  d.proof_file_path, d.disbursement_date
+           FROM public.kpr_disbursements d
+           INNER JOIN public.kpr_applications k ON k.id = d.kpr_application_id
+           WHERE k.booking_id = $1 ORDER BY d.sequence_number ASC`,
+          [bookingId]
+        );
+        const refunds = await db.query<BookingDocumentsMetadata['refundProofs'][number]>(
+          `SELECT id, reference_number, refund_amount, status, proof_file_path, refund_date
+           FROM public.refund_transactions
+           WHERE booking_id = $1 ORDER BY created_at DESC`,
+          [bookingId]
+        );
+        const deal = await db.query<NonNullable<BookingDocumentsMetadata['dealContract']>>(
+          `SELECT id, reference_number, contract_document_number, contract_file_path,
+                  contract_signed_at
+           FROM public.deals WHERE booking_id = $1 LIMIT 1`,
+          [bookingId]
+        );
 
-      const [paymentRecordsRes, kprAppRes, refundsRes, dealRes] = await Promise.all([
-        supabase
-          .from('payment_records')
-          .select(
-            'id, reference_number, paid_amount, payment_date, proof_file_path, proof_file_name, verification_status, submitted_at'
-          )
-          .eq('booking_id', bookingId)
-          .order('submitted_at', { ascending: false }),
-        supabase
-          .from('kpr_applications')
-          .select(
-            'id, reference_number, application_status, current_stage, kpr_documents(id, document_name, is_mandatory, status, file_path, file_name, uploaded_at, verified_at, verification_notes), kpr_disbursements(id, tranche_type, sequence_number, disbursement_reference, proof_file_path, disbursement_date)'
-          )
-          .eq('booking_id', bookingId)
-          .maybeSingle(),
-        supabase
-          .from('refund_transactions')
-          .select('id, reference_number, refund_amount, status, proof_file_path, refund_date')
-          .eq('booking_id', bookingId)
-          .order('created_at', { ascending: false }),
-        supabase
-          .from('deals')
-          .select(
-            'id, reference_number, contract_document_number, contract_file_path, contract_signed_at'
-          )
-          .eq('booking_id', bookingId)
-          .maybeSingle(),
-      ]);
-
-      if (paymentRecordsRes.error) {
-        throw translateDatabaseOrRpcError(paymentRecordsRes.error);
-      }
-      if (kprAppRes.error) {
-        throw translateDatabaseOrRpcError(kprAppRes.error);
-      }
-      if (refundsRes.error) {
-        throw translateDatabaseOrRpcError(refundsRes.error);
-      }
-      if (dealRes.error) {
-        throw translateDatabaseOrRpcError(dealRes.error);
-      }
-
-      const kprDocs = [...(kprAppRes.data?.kpr_documents ?? [])].sort((a, b) =>
-        a.document_name.localeCompare(b.document_name)
-      );
-      const kprDisbursements = [...(kprAppRes.data?.kpr_disbursements ?? [])].sort(
-        (a, b) => a.sequence_number - b.sequence_number
-      );
+        return {
+          paymentProofs: paymentRecords.rows,
+          kprApplicationStatus: kprApplication.rows[0]?.application_status ?? null,
+          kprCurrentStage: kprApplication.rows[0]?.current_stage ?? null,
+          kprDocuments: kprDocuments.rows,
+          kprDisbursementProofs: kprDisbursements.rows,
+          refundProofs: refunds.rows,
+          dealContract: deal.rows[0] ?? null,
+        };
+      });
 
       return {
         message: 'Metadata dokumen Booking berhasil dimuat.',
-        data: {
-          paymentProofs: paymentRecordsRes.data ?? [],
-          kprApplicationStatus: kprAppRes.data?.application_status ?? null,
-          kprCurrentStage: kprAppRes.data?.current_stage ?? null,
-          kprDocuments: kprDocs,
-          kprDisbursementProofs: kprDisbursements,
-          refundProofs: refundsRes.data ?? [],
-          dealContract: dealRes.data ?? null,
-        },
+        data,
       };
     }
   );

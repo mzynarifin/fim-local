@@ -1,8 +1,9 @@
 // Lokasi: src/modules/crm/pipeline/pipeline.service.ts
-// Level Topologis: L5 (Service Layer untuk Modul K — Sales Pipeline)
 
 import 'server-only';
-import { createSupabaseServerClient } from '@/lib/supabase/server';
+
+import { getDbPool } from '@/lib/db/pool';
+import { withDatabaseUser } from '@/lib/db/transaction';
 import { AppError, translateDatabaseOrRpcError } from '@/lib/errors/app-error';
 import { assertResourceOwnership } from '@/modules/identity/auth/auth.guards';
 import type { AuthenticatedUserContext } from '@/types/database.types';
@@ -16,84 +17,79 @@ const TRANSACTION_CONTROLLED_STAGES = new Set([
 ]);
 
 export const PipelineService = {
-  /**
-   * Memindahkan tahap pipeline pra-transaksi (NEW s/d NEGOTIATION atau CLOSED_LOST).
-   * Catatan: Tahap BOOKING, PAYMENT_KPR_PROCESS, dan CLOSED_WON dikendalikan otomatis oleh RPC TX-01, TX-02, TX-05, TX-06, TX-08!
-   */
   async transitionPreTransactionStage(
     actor: AuthenticatedUserContext,
     input: z.infer<typeof transitionLeadPipelineSchema>
   ) {
-    const supabase = await createSupabaseServerClient();
+    try {
+      return await withDatabaseUser(getDbPool(), actor.userId, async (db) => {
+        const leadResult = await db.query<Record<string, unknown> & {
+          id: string;
+          assigned_sales_id: string;
+          team_id: string;
+          pipeline_stage: string;
+          budget_amount: number | string;
+          purchase_timeline: string;
+        }>(
+          `SELECT id, assigned_sales_id, team_id, pipeline_stage,
+                  budget_amount, purchase_timeline
+           FROM public.leads WHERE id = $1`,
+          [input.leadId]
+        );
+        const lead = leadResult.rows[0];
+        if (!lead) throw new Error('LEAD_NOT_FOUND');
+        assertResourceOwnership(actor, lead.assigned_sales_id, lead.team_id);
 
-    const { data: lead, error: fetchErr } = await supabase
-      .from('leads')
-      .select(
-        'id, assigned_sales_id, team_id, pipeline_stage, budget_amount, purchase_timeline'
-      )
-      .eq('id', input.leadId)
-      .single();
+        if (lead.pipeline_stage === input.targetStage) return lead;
+        if (TRANSACTION_CONTROLLED_STAGES.has(lead.pipeline_stage)) {
+          throw new AppError({
+            message: `Lead sedang berada pada tahap transaksi terkunci (${lead.pipeline_stage}) dan tidak dapat diubah manual lewat pipeline pra-transaksi.`,
+            category: 'BUSINESS_RULE_ERROR',
+            code: 'TRANSACTION_PIPELINE_STAGE_LOCKED',
+            statusCode: 422,
+          });
+        }
+        if (
+          input.targetStage === 'QUALIFIED' &&
+          (Number(lead.budget_amount) <= 0 || lead.purchase_timeline === 'UNSPECIFIED')
+        ) {
+          throw new AppError({
+            message: 'Untuk memindahkan Lead ke tahap QUALIFIED, estimasi Budget dan Timeline Pembelian wajib dilengkapi terlebih dahulu.',
+            category: 'BUSINESS_RULE_ERROR',
+            code: 'QUALIFICATION_INCOMPLETE',
+            statusCode: 422,
+          });
+        }
 
-    if (fetchErr || !lead) {
-      throw translateDatabaseOrRpcError(fetchErr);
-    }
+        const updatedResult = await db.query<Record<string, unknown>>(
+          `UPDATE public.leads
+           SET pipeline_stage = $2,
+               lost_reason = CASE WHEN $2 = 'CLOSED_LOST' THEN $3 ELSE NULL END,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = $1
+           RETURNING *`,
+          [input.leadId, input.targetStage, input.targetStage === 'CLOSED_LOST' ? input.lostReason : null]
+        );
+        const updated = updatedResult.rows[0];
+        if (!updated) throw new Error('LEAD_UPDATE_FAILED');
 
-    assertResourceOwnership(actor, lead.assigned_sales_id, lead.team_id);
-
-    if (lead.pipeline_stage === input.targetStage) {
-      return lead;
-    }
-
-    if (TRANSACTION_CONTROLLED_STAGES.has(lead.pipeline_stage)) {
-      throw new AppError({
-        message: `Lead sedang berada pada tahap transaksi terkunci (${lead.pipeline_stage}) dan tidak dapat diubah manual lewat pipeline pra-transaksi.`,
-        category: 'BUSINESS_RULE_ERROR',
-        code: 'TRANSACTION_PIPELINE_STAGE_LOCKED',
-        statusCode: 422,
+        await db.query(
+          `INSERT INTO public.lead_pipeline_histories
+             (lead_id, from_stage, to_stage, notes, lost_reason, changed_by)
+           VALUES ($1, $2, $3, $4, $5, $6)`,
+          [
+            lead.id,
+            lead.pipeline_stage,
+            input.targetStage,
+            input.notes ?? null,
+            input.targetStage === 'CLOSED_LOST' ? input.lostReason : null,
+            actor.userId,
+          ]
+        );
+        return updated;
       });
+    } catch (error) {
+      throw translateDatabaseOrRpcError(error);
     }
-
-    // Stage Gate Modul K: Untuk naik ke QUALIFIED, budget & timeline wajib sudah diisi
-    if (
-      input.targetStage === 'QUALIFIED' &&
-      (Number(lead.budget_amount) <= 0 || lead.purchase_timeline === 'UNSPECIFIED')
-    ) {
-      throw new AppError({
-        message:
-          'Untuk memindahkan Lead ke tahap QUALIFIED, estimasi Budget dan Timeline Pembelian wajib dilengkapi terlebih dahulu.',
-        category: 'BUSINESS_RULE_ERROR',
-        code: 'QUALIFICATION_INCOMPLETE',
-        statusCode: 422,
-      });
-    }
-
-    const { data: updated, error: updateErr } = await supabase
-      .from('leads')
-      .update({
-        pipeline_stage: input.targetStage,
-        lost_reason: input.targetStage === 'CLOSED_LOST' ? input.lostReason : null,
-      })
-      .eq('id', input.leadId)
-      .select('*')
-      .single();
-
-    if (updateErr || !updated) {
-      throw translateDatabaseOrRpcError(updateErr);
-    }
-
-    const { error: histErr } = await supabase.from('lead_pipeline_histories').insert({
-      lead_id: lead.id,
-      from_stage: lead.pipeline_stage,
-      to_stage: input.targetStage,
-      notes: input.notes ?? null,
-      lost_reason: input.targetStage === 'CLOSED_LOST' ? input.lostReason : null,
-      changed_by: actor.userId,
-    });
-
-    if (histErr) {
-      throw translateDatabaseOrRpcError(histErr);
-    }
-
-    return updated;
   },
 };

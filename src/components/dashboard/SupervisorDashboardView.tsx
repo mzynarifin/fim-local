@@ -1,7 +1,6 @@
 // Lokasi: src/components/dashboard/SupervisorDashboardView.tsx
 // View Dashboard Tim untuk Role SUPERVISOR (DESIGN.md v2.1 Bagian 7.2)
 
-import React from 'react';
 import Link from 'next/link';
 import {
   Users,
@@ -14,8 +13,10 @@ import {
   TrendingUp,
   TrendingDown,
   Building2,
+  Wallet,
 } from 'lucide-react';
 import type { StandardizedExecutiveMetrics } from '@/modules/analytics/metrics.service';
+import type { FinanceDashboardSummary } from '@/modules/finance/finance.service';
 import { formatRupiah, formatDateID, formatDateTimeID } from '@/lib/utils/format';
 import { KpiCard } from '@/components/ui/KpiCard';
 import {
@@ -95,6 +96,7 @@ export interface SupervisorDashboardViewProps {
   teamName: string;
   teamCode: string;
   metrics: StandardizedExecutiveMetrics;
+  financeSummary: FinanceDashboardSummary;
   activeTeamBookingsCount: number;
   teamOverdueTasksCount: number;
   memberWorkloads: SupervisorSalesMemberWorkload[];
@@ -109,6 +111,7 @@ export function SupervisorDashboardView({
   teamName,
   teamCode,
   metrics,
+  financeSummary,
   activeTeamBookingsCount,
   teamOverdueTasksCount,
   memberWorkloads,
@@ -153,7 +156,7 @@ export function SupervisorDashboardView({
         <KpiCard
           label="Closing Tim"
           value={`${metrics.salesAndContracts.salesClosingsCount} Unit`}
-          subtext={`Nilai Kontrak: ${formatRupiah(metrics.salesAndContracts.totalContractedSalesValue)}`}
+          subtext={`Total Nilai Transaksi Properti: ${formatRupiah(financeSummary.totalTransactionValue)}`}
           icon={<Briefcase className="h-4 w-4" strokeWidth={1.75} />}
           tone="success"
         />
@@ -169,9 +172,40 @@ export function SupervisorDashboardView({
         <KpiCard
           label="Tugas Overdue Tim"
           value={`${teamOverdueTasksCount} Tugas`}
-          subtext={`Piutang Overdue: ${formatRupiah(metrics.finance.overdueReceivablesAmount)}`}
+          subtext={`Tagihan Pembayaran Konsumen Terlambat: ${formatRupiah(financeSummary.customerPayments.overdueCustomerBills)}`}
           icon={<AlertTriangle className="h-4 w-4" strokeWidth={1.75} />}
           tone={teamOverdueTasksCount > 0 ? 'error' : 'default'}
+        />
+      </div>
+
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <KpiCard
+          label="Total Estimasi Komisi Closing Tim"
+          value={formatRupiah(financeSummary.estimatedDeveloperCommission)}
+          subtext={`${financeSummary.closingCount} Closing Tim`}
+          icon={<Wallet className="h-4 w-4" strokeWidth={1.75} />}
+          tone="success"
+        />
+        <KpiCard
+          label="Alokasi Komisi Sales Tim"
+          value={formatRupiah(financeSummary.salesAllocation)}
+          subtext="Alokasi kebijakan, bukan pembayaran otomatis"
+          icon={<Users className="h-4 w-4" strokeWidth={1.75} />}
+          tone="default"
+        />
+        <KpiCard
+          label="Alokasi Komisi Supervisor"
+          value={formatRupiah(financeSummary.supervisorAllocation)}
+          subtext="Untuk Supervisor tim closing"
+          icon={<Briefcase className="h-4 w-4" strokeWidth={1.75} />}
+          tone="default"
+        />
+        <KpiCard
+          label="Komisi Developer Belum Diterima"
+          value={formatRupiah(financeSummary.commissionPending)}
+          subtext={`${financeSummary.customerPayments.pendingVerificationCount} bukti pembayaran konsumen menunggu Admin`}
+          icon={<AlertTriangle className="h-4 w-4" strokeWidth={1.75} />}
+          tone={financeSummary.commissionPending > 0 ? 'warning' : 'default'}
         />
       </div>
 

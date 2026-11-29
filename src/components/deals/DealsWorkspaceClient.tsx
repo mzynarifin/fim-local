@@ -451,7 +451,7 @@ export function DealsWorkspaceClient({
           tone="success"
         />
         <KpiCard
-          label="Nilai Kontrak"
+          label="Total Nilai Transaksi Properti"
           value={formatRupiah(stats.totalClosedWonValue)}
           subtext="Total final_deal_value terikat"
           icon={<Wallet className="h-4 w-4" strokeWidth={1.75} />}
@@ -531,7 +531,7 @@ export function DealsWorkspaceClient({
                     <th className="px-4 py-3">No. Deal &amp; Booking</th>
                     <th className="px-4 py-3">Konsumen &amp; Unit</th>
                     <th className="px-4 py-3">Metode</th>
-                    <th className="px-4 py-3 text-right">Nilai Kontrak</th>
+                    <th className="px-4 py-3 text-right">Total Nilai Transaksi Properti</th>
                     <th className="px-4 py-3">Dimensi Status (3 Chip)</th>
                     <th className="px-4 py-3 text-right">Aksi</th>
                   </tr>
@@ -733,7 +733,7 @@ export function DealsWorkspaceClient({
                     </div>
 
                     <div className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] p-2.5">
-                      <p className="text-[11px] text-[#64748B]">Nilai Kontrak</p>
+                      <p className="text-[11px] text-[#64748B]">Total Nilai Transaksi Properti</p>
                       <p className="font-mono text-sm font-bold text-[#0F172A] tabular-nums">
                         {formatRupiah(deal.finalDealValue)}
                       </p>

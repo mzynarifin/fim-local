@@ -2,9 +2,11 @@
 // Level Topologis: L6-L9 (Service Layer untuk Modul N, O, P, dan R)
 
 import 'server-only';
-import { createSupabaseServerClient } from '@/lib/supabase/server';
+import { getDbPool } from '@/lib/db/pool';
+import { withDatabaseUser } from '@/lib/db/transaction';
 import { getServerEnv } from '@/lib/env/server';
 import { AppError, translateDatabaseOrRpcError } from '@/lib/errors/app-error';
+import { requireAuthContext } from '@/lib/auth/server';
 import { AuditSink } from '@/modules/shared/audit/audit.sink';
 import { NotificationSink } from '@/modules/shared/notifications/notification.sink';
 import { PrivateStorageService } from '@/modules/shared/storage/storage.service';
@@ -19,7 +21,7 @@ import {
   ALLOWED_FILE_EXTENSIONS,
   extractFileExtension,
 } from '@/modules/shared/storage/storage.validator';
-import type { AuthenticatedUserContext } from '@/types/database.types';
+import type { AuthenticatedUserContext, SystemRole } from '@/types/database.types';
 import type { z } from 'zod';
 import type {
   advanceKprPreApprovalStageSchema,
@@ -64,29 +66,35 @@ function resolveValidatedUploadExtension(file: File | null | undefined): string 
   return ext;
 }
 
+async function callPostgresRpc<T>(
+  roles: SystemRole[],
+  functionName: string,
+  values: unknown[]
+): Promise<T> {
+  const actor = await requireAuthContext(roles);
+  try {
+    return await withDatabaseUser(getDbPool(), actor.userId, async (db) => {
+      const result = await db.query<{ result: T }>(
+        `SELECT public.${functionName}(${values.map((_, index) => `$${index + 1}`).join(', ')}) AS result`,
+        values
+      );
+      const value = result.rows[0]?.result;
+      if (value === undefined || value === null) {
+        throw new Error('RPC_RETURNED_NO_RESULT');
+      }
+      return value;
+    });
+  } catch (error) {
+    throw translateDatabaseOrRpcError(error);
+  }
+}
+
 export const TransactionsService = {
   /**
    * 1. Mengajukan Booking baru melalui RPC Atomik TX-01 (rpc_create_booking).
    */
   async createBookingViaRpc(input: z.infer<typeof createBookingSchema>) {
-    const supabase = await createSupabaseServerClient();
-
-    const { data, error } = await supabase.rpc('rpc_create_booking', {
-      p_lead_id: input.leadId,
-      p_unit_id: input.unitId,
-      p_payment_method: input.paymentMethod,
-      p_booking_fee_amount: input.bookingFeeAmount,
-      p_promo_id: input.promoId ?? null,
-      p_is_booking_fee_part_of_dp: input.isBookingFeePartOfDp,
-      p_agreed_dp_total_amount: input.agreedDpTotalAmount,
-      p_notes: input.notes ?? null,
-    });
-
-    if (error) {
-      throw translateDatabaseOrRpcError(error);
-    }
-
-    return data as {
+    return callPostgresRpc<{
       booking_id: string;
       reference_number: string;
       unit_id: string;
@@ -94,7 +102,16 @@ export const TransactionsService = {
       agreed_final_price: number;
       booking_fee_schedule_id: string;
       expires_at: string;
-    };
+    }>(['ADMIN', 'SUPERVISOR', 'SALES'], 'rpc_create_booking', [
+      input.leadId,
+      input.unitId,
+      input.paymentMethod,
+      input.bookingFeeAmount,
+      input.promoId ?? null,
+      input.isBookingFeePartOfDp,
+      input.agreedDpTotalAmount,
+      input.notes ?? null,
+    ]);
   },
 
   /**
@@ -106,61 +123,49 @@ export const TransactionsService = {
     actor: AuthenticatedUserContext,
     input: z.infer<typeof extendBookingExpirySchema>
   ) {
-    const supabase = await createSupabaseServerClient();
+    let booking: { id: string; reference_number: string; status: string; expires_at: string };
+    let newExpiresAt: string;
+    try {
+      ({ booking, newExpiresAt } = await withDatabaseUser(getDbPool(), actor.userId, async (db) => {
+        const bookingResult = await db.query<typeof booking>(
+          `SELECT id, reference_number, status, expires_at
+           FROM public.bookings WHERE id = $1`,
+          [input.bookingId]
+        );
+        const currentBooking = bookingResult.rows[0];
+        if (!currentBooking) throw new Error('BOOKING_NOT_FOUND');
 
-    const { data: booking, error: fetchErr } = await supabase
-      .from('bookings')
-      .select('id, reference_number, status, expires_at')
-      .eq('id', input.bookingId)
-      .single();
-
-    if (fetchErr || !booking) {
-      throw translateDatabaseOrRpcError(fetchErr);
-    }
-
-    if (booking.status !== 'PENDING_FEE') {
+        if (currentBooking.status !== 'PENDING_FEE') {
       throw new AppError({
-        message: `Hanya Booking dengan status PENDING_FEE yang dapat diperpanjang masa berlakunya (status saat ini: ${booking.status}).`,
+        message: `Hanya Booking dengan status PENDING_FEE yang dapat diperpanjang masa berlakunya (status saat ini: ${currentBooking.status}).`,
         category: 'BUSINESS_RULE_ERROR',
         code: 'INVALID_BOOKING_EXTENSION_STATE',
         statusCode: 422,
       });
-    }
+        }
 
-    const baseTime = Math.max(Date.now(), new Date(booking.expires_at).getTime());
-    const newExpiresAt = new Date(
-      baseTime + input.additionalHours * 3600 * 1000
-    ).toISOString();
+        const baseTime = Math.max(Date.now(), new Date(currentBooking.expires_at).getTime());
+        const nextExpiresAt = new Date(baseTime + input.additionalHours * 3600 * 1000).toISOString();
 
-    // Perbarui bookings dengan guard status & expires_at sebelumnya (optimistic concurrency)
-    const { data: updatedBooking, error: updErr } = await supabase
-      .from('bookings')
-      .update({ expires_at: newExpiresAt })
-      .eq('id', booking.id)
-      .eq('status', 'PENDING_FEE')
-      .eq('expires_at', booking.expires_at)
-      .select('id')
-      .single();
+        const updated = await db.query<{ id: string }>(
+          `UPDATE public.bookings
+           SET expires_at = $2, updated_at = CURRENT_TIMESTAMP
+           WHERE id = $1 AND status = 'PENDING_FEE' AND expires_at = $3
+           RETURNING id`,
+          [currentBooking.id, nextExpiresAt, currentBooking.expires_at]
+        );
+        if (!updated.rows[0]) throw new Error('BOOKING_EXTENSION_CONCURRENCY_CONFLICT');
 
-    if (updErr || !updatedBooking) {
-      throw translateDatabaseOrRpcError(updErr);
-    }
-
-    const { error: extErr } = await supabase.from('booking_extensions').insert({
-      booking_id: booking.id,
-      old_expires_at: booking.expires_at,
-      new_expires_at: newExpiresAt,
-      reason: input.reason,
-      extended_by: actor.userId,
-    });
-
-    if (extErr) {
-      // Compensating restore expires_at jika pencatatan riwayat ekstensi gagal
-      await supabase
-        .from('bookings')
-        .update({ expires_at: booking.expires_at })
-        .eq('id', booking.id);
-      throw translateDatabaseOrRpcError(extErr);
+        await db.query(
+          `INSERT INTO public.booking_extensions
+             (booking_id, old_expires_at, new_expires_at, reason, extended_by)
+           VALUES ($1, $2, $3, $4, $5)`,
+          [currentBooking.id, currentBooking.expires_at, nextExpiresAt, input.reason, actor.userId]
+        );
+        return { booking: currentBooking, newExpiresAt: nextExpiresAt };
+      }));
+    } catch (error) {
+      throw translateDatabaseOrRpcError(error);
     }
 
     await AuditSink.record({
@@ -185,106 +190,96 @@ export const TransactionsService = {
     actor: AuthenticatedUserContext,
     input: z.infer<typeof generateInstallmentSchedulesSchema>
   ) {
-    const supabase = await createSupabaseServerClient();
+    let bookingId = input.bookingId;
+    let inserted: Record<string, unknown>[] = [];
+    let remainingPrincipal = 0;
+    try {
+      ({ bookingId, inserted, remainingPrincipal } = await withDatabaseUser(
+        getDbPool(),
+        actor.userId,
+        async (db) => {
+          const bookingResult = await db.query<{
+            id: string;
+            payment_method: string;
+            agreed_final_price: number | string;
+            booking_fee_amount: number | string;
+            is_booking_fee_part_of_dp: boolean;
+            agreed_dp_total_amount: number | string;
+            status: string;
+          }>(
+            `SELECT id, payment_method, agreed_final_price, booking_fee_amount,
+                    is_booking_fee_part_of_dp, agreed_dp_total_amount, status
+             FROM public.bookings WHERE id = $1`,
+            [input.bookingId]
+          );
+          const booking = bookingResult.rows[0];
+          if (!booking) throw new Error('BOOKING_NOT_FOUND');
+          if (booking.status !== 'ACTIVE') {
+            throw new AppError({
+              message: `Jadwal cicilan Cash Bertahap hanya dapat disusun saat Booking berstatus ACTIVE (status saat ini: ${booking.status}).`,
+              category: 'BUSINESS_RULE_ERROR',
+              code: 'INVALID_BOOKING_STATUS_FOR_INSTALLMENTS',
+              statusCode: 422,
+            });
+          }
+          if (booking.payment_method !== 'CASH_BERTAHAP') {
+            throw new AppError({
+              message: 'Pembuatan termin cicilan bertahap hanya berlaku untuk metode CASH_BERTAHAP.',
+              category: 'BUSINESS_RULE_ERROR',
+              code: 'NOT_CASH_BERTAHAP',
+              statusCode: 422,
+            });
+          }
+          const countResult = await db.query<{ count: string }>(
+            `SELECT count(*)::text AS count
+             FROM public.payment_schedules
+             WHERE booking_id = $1 AND schedule_type = 'INSTALLMENT' AND status <> 'CANCELLED'`,
+            [booking.id]
+          );
+          if (Number(countResult.rows[0]?.count ?? 0) > 0) {
+            throw new AppError({
+              message: 'Jadwal cicilan bertahap untuk Booking ini sudah dibuat sebelumnya.',
+              category: 'CONFLICT_ERROR',
+              code: 'INSTALLMENTS_ALREADY_GENERATED',
+              statusCode: 409,
+            });
+          }
 
-    const { data: booking, error: bErr } = await supabase
-      .from('bookings')
-      .select(
-        'id, payment_method, agreed_final_price, booking_fee_amount, is_booking_fee_part_of_dp, agreed_dp_total_amount, status'
-      )
-      .eq('id', input.bookingId)
-      .single();
-
-    if (bErr || !booking) {
-      throw translateDatabaseOrRpcError(bErr);
-    }
-
-    if (booking.status !== 'ACTIVE') {
-      throw new AppError({
-        message: `Jadwal cicilan Cash Bertahap hanya dapat disusun saat Booking berstatus ACTIVE (status saat ini: ${booking.status}).`,
-        category: 'BUSINESS_RULE_ERROR',
-        code: 'INVALID_BOOKING_STATUS_FOR_INSTALLMENTS',
-        statusCode: 422,
-      });
-    }
-
-    if (booking.payment_method !== 'CASH_BERTAHAP') {
-      throw new AppError({
-        message: 'Pembuatan termin cicilan bertahap hanya berlaku untuk metode CASH_BERTAHAP.',
-        category: 'BUSINESS_RULE_ERROR',
-        code: 'NOT_CASH_BERTAHAP',
-        statusCode: 422,
-      });
-    }
-
-    const { count: existingInstallments, error: countErr } = await supabase
-      .from('payment_schedules')
-      .select('id', { count: 'exact', head: true })
-      .eq('booking_id', booking.id)
-      .eq('schedule_type', 'INSTALLMENT')
-      .neq('status', 'CANCELLED');
-
-    if (countErr) {
-      throw translateDatabaseOrRpcError(countErr);
-    }
-
-    if ((existingInstallments ?? 0) > 0) {
-      throw new AppError({
-        message: 'Jadwal cicilan bertahap untuk Booking ini sudah dibuat sebelumnya.',
-        category: 'CONFLICT_ERROR',
-        code: 'INSTALLMENTS_ALREADY_GENERATED',
-        statusCode: 409,
-      });
-    }
-
-    const totalUpfront = booking.is_booking_fee_part_of_dp
-      ? Math.max(Number(booking.agreed_dp_total_amount), Number(booking.booking_fee_amount))
-      : Number(booking.agreed_dp_total_amount) + Number(booking.booking_fee_amount);
-
-    const remainingPrincipal = Number(booking.agreed_final_price) - totalUpfront;
-
-    if (remainingPrincipal < input.installmentCount) {
-      throw new AppError({
-        message: 'Sisa pokok cicilan setelah dikurangi Booking Fee dan DP tidak mencukupi untuk jumlah termin yang diminta.',
-        category: 'BUSINESS_RULE_ERROR',
-        code: 'INSUFFICIENT_INSTALLMENT_PRINCIPAL',
-        statusCode: 422,
-      });
-    }
-
-    const baseInstallment = Math.floor(remainingPrincipal / input.installmentCount);
-    const remainder =
-      remainingPrincipal - baseInstallment * (input.installmentCount - 1);
-
-    const startDate = new Date(`${input.firstDueDate}T00:00:00Z`);
-    const rowsToInsert = [];
-
-    for (let i = 1; i <= input.installmentCount; i++) {
-      const dueDate = new Date(startDate);
-      dueDate.setUTCMonth(dueDate.getUTCMonth() + (i - 1));
-      const dueDateStr = dueDate.toISOString().slice(0, 10);
-      const amount = i === input.installmentCount ? remainder : baseInstallment;
-
-      rowsToInsert.push({
-        booking_id: booking.id,
-        schedule_type: 'INSTALLMENT' as const,
-        installment_number: i,
-        title: `Cicilan Cash Bertahap Termin Ke-${i} dari ${input.installmentCount}`,
-        scheduled_amount: amount,
-        verified_paid_amount: 0,
-        remaining_amount: amount,
-        due_date: dueDateStr,
-        status: 'UNPAID' as const,
-      });
-    }
-
-    const { data: inserted, error: insErr } = await supabase
-      .from('payment_schedules')
-      .insert(rowsToInsert)
-      .select('*');
-
-    if (insErr) {
-      throw translateDatabaseOrRpcError(insErr);
+          const totalUpfront = booking.is_booking_fee_part_of_dp
+            ? Math.max(Number(booking.agreed_dp_total_amount), Number(booking.booking_fee_amount))
+            : Number(booking.agreed_dp_total_amount) + Number(booking.booking_fee_amount);
+          const principal = Number(booking.agreed_final_price) - totalUpfront;
+          if (principal < input.installmentCount) {
+            throw new AppError({
+              message: 'Sisa pokok cicilan setelah dikurangi Booking Fee dan DP tidak mencukupi untuk jumlah termin yang diminta.',
+              category: 'BUSINESS_RULE_ERROR',
+              code: 'INSUFFICIENT_INSTALLMENT_PRINCIPAL',
+              statusCode: 422,
+            });
+          }
+          const baseInstallment = Math.floor(principal / input.installmentCount);
+          const remainder = principal - baseInstallment * (input.installmentCount - 1);
+          const startDate = new Date(`${input.firstDueDate}T00:00:00Z`);
+          const rows: Record<string, unknown>[] = [];
+          for (let i = 1; i <= input.installmentCount; i++) {
+            const dueDate = new Date(startDate);
+            dueDate.setUTCMonth(dueDate.getUTCMonth() + (i - 1));
+            const amount = i === input.installmentCount ? remainder : baseInstallment;
+            const row = await db.query<Record<string, unknown>>(
+              `INSERT INTO public.payment_schedules
+                 (booking_id, schedule_type, installment_number, title,
+                  scheduled_amount, verified_paid_amount, remaining_amount, due_date, status)
+               VALUES ($1, 'INSTALLMENT', $2, $3, $4, 0, $4, $5, 'UNPAID')
+               RETURNING *`,
+              [booking.id, i, `Cicilan Cash Bertahap Termin Ke-${i} dari ${input.installmentCount}`, amount, dueDate.toISOString().slice(0, 10)]
+            );
+            if (row.rows[0]) rows.push(row.rows[0]);
+          }
+          return { bookingId: booking.id, inserted: rows, remainingPrincipal: principal };
+        }
+      ));
+    } catch (error) {
+      throw translateDatabaseOrRpcError(error);
     }
 
     await AuditSink.record({
@@ -292,7 +287,7 @@ export const TransactionsService = {
       actorRole: actor.systemRole,
       actionType: 'INSTALLMENT_SCHEDULES_GENERATED',
       entityTable: 'bookings',
-      entityId: booking.id,
+      entityId: bookingId,
       newValues: {
         installment_count: input.installmentCount,
         total_installment_principal: remainingPrincipal,
@@ -300,7 +295,7 @@ export const TransactionsService = {
       reason: `Pembuatan ${input.installmentCount} termin jadwal cicilan Cash Bertahap.`,
     });
 
-    return inserted ?? [];
+    return inserted;
   },
 
   /**
@@ -313,17 +308,27 @@ export const TransactionsService = {
     proofFile: File | null | undefined
   ) {
     const ext = resolveValidatedUploadExtension(proofFile);
-    const supabase = await createSupabaseServerClient();
 
     // Pra-cek DB sebelum upload agar tidak mengirim file yatim ke Storage
-    const { data: schedule, error: schedErr } = await supabase
-      .from('payment_schedules')
-      .select('id, booking_id, remaining_amount, status, bookings!inner(status)')
-      .eq('id', input.paymentScheduleId)
-      .eq('booking_id', input.bookingId)
-      .single();
+    const scheduleResult = await withDatabaseUser(getDbPool(), actor.userId, (db) =>
+      db.query<{
+        id: string;
+        booking_id: string;
+        remaining_amount: number | string;
+        schedule_status: string;
+        booking_status: string;
+      }>(
+        `SELECT ps.id, ps.booking_id, ps.remaining_amount,
+                ps.status AS schedule_status, b.status AS booking_status
+         FROM public.payment_schedules AS ps
+         INNER JOIN public.bookings AS b ON b.id = ps.booking_id
+         WHERE ps.id = $1 AND ps.booking_id = $2`,
+        [input.paymentScheduleId, input.bookingId]
+      )
+    );
+    const schedule = scheduleResult.rows[0];
 
-    if (schedErr || !schedule) {
+    if (!schedule) {
       throw new AppError({
         message: 'Jadwal pembayaran tidak ditemukan atau Anda tidak berwenang mengakses Booking ini.',
         category: 'NOT_FOUND_ERROR',
@@ -332,22 +337,18 @@ export const TransactionsService = {
       });
     }
 
-    const bookingRel = Array.isArray(schedule.bookings)
-      ? schedule.bookings[0]
-      : schedule.bookings;
-
-    if (!bookingRel || !['PENDING_FEE', 'ACTIVE'].includes(bookingRel.status)) {
+    if (!['PENDING_FEE', 'ACTIVE'].includes(schedule.booking_status)) {
       throw new AppError({
-        message: `Booking berstatus [${bookingRel?.status ?? 'UNKNOWN'}] dan tidak lagi menerima pengajuan bukti pembayaran.`,
+        message: `Booking berstatus [${schedule.booking_status}] dan tidak lagi menerima pengajuan bukti pembayaran.`,
         category: 'BUSINESS_RULE_ERROR',
         code: 'BOOKING_NOT_PAYABLE',
         statusCode: 422,
       });
     }
 
-    if (schedule.status === 'PAID' || schedule.status === 'CANCELLED') {
+    if (schedule.schedule_status === 'PAID' || schedule.schedule_status === 'CANCELLED') {
       throw new AppError({
-        message: `Jadwal tagihan berstatus [${schedule.status}] dan tidak dapat menerima pembayaran baru.`,
+        message: `Jadwal tagihan berstatus [${schedule.schedule_status}] dan tidak dapat menerima pembayaran baru.`,
         category: 'BUSINESS_RULE_ERROR',
         code: 'SCHEDULE_NOT_PAYABLE',
         statusCode: 422,
@@ -377,28 +378,31 @@ export const TransactionsService = {
 
     try {
       // 2. Simpan metadata ke tabel payment_records (Nomor PAY-YYYYMM-XXXX diisi otomatis oleh trigger!)
-      const { data: record, error } = await supabase
-        .from('payment_records')
-        .insert({
-          reference_number: '',
-          booking_id: input.bookingId,
-          payment_schedule_id: input.paymentScheduleId,
-          submitted_by_sales_id: actor.userId,
-          paid_amount: input.paidAmount,
-          payment_date: input.paymentDate,
-          payment_channel: input.paymentChannel,
-          proof_file_path: uploaded.filePath,
-          proof_file_name: uploaded.sanitizedFileName,
-          replaces_payment_id: input.replacesPaymentId ?? null,
-          verification_status: 'PENDING_VERIFICATION',
-          sales_notes: input.salesNotes ?? null,
-        })
-        .select('*')
-        .single();
-
-      if (error || !record) {
-        throw translateDatabaseOrRpcError(error);
-      }
+      const record = await withDatabaseUser(getDbPool(), actor.userId, async (db) => {
+        const result = await db.query<Record<string, unknown>>(
+          `INSERT INTO public.payment_records
+             (reference_number, booking_id, payment_schedule_id, submitted_by_sales_id,
+              paid_amount, payment_date, payment_channel, proof_file_path,
+              proof_file_name, replaces_payment_id, verification_status, sales_notes)
+           VALUES ('', $1, $2, $3, $4, $5, $6, $7, $8, $9, 'PENDING_VERIFICATION', $10)
+           RETURNING *`,
+          [
+            input.bookingId,
+            input.paymentScheduleId,
+            actor.userId,
+            input.paidAmount,
+            input.paymentDate,
+            input.paymentChannel,
+            uploaded.filePath,
+            uploaded.sanitizedFileName,
+            input.replacesPaymentId ?? null,
+            input.salesNotes ?? null,
+          ]
+        );
+        const row = result.rows[0];
+        if (!row) throw new Error('PAYMENT_RECORD_CREATION_FAILED');
+        return row;
+      });
 
       return record;
     } catch (dbErr) {
@@ -412,22 +416,14 @@ export const TransactionsService = {
    * 5. Memverifikasi atau menolak bukti pembayaran melalui RPC Atomik TX-02.
    */
   async verifyPaymentRecordViaRpc(input: z.infer<typeof verifyPaymentRecordSchema>) {
-    const supabase = await createSupabaseServerClient();
-
-    const { data, error } = await supabase.rpc('rpc_verify_payment_record', {
-      p_payment_record_id: input.paymentRecordId,
-      p_decision: input.decision,
-      p_verification_notes: input.verificationNotes ?? null,
-      p_expired_booking_action: input.expiredBookingAction ?? null,
-      p_kpr_bank_name: input.kprBankName,
-      p_kpr_tenor_years: input.kprTenorYears,
-    });
-
-    if (error) {
-      throw translateDatabaseOrRpcError(error);
-    }
-
-    return data;
+    return callPostgresRpc(['ADMIN'], 'rpc_verify_payment_record', [
+      input.paymentRecordId,
+      input.decision,
+      input.verificationNotes ?? null,
+      input.expiredBookingAction ?? null,
+      input.kprBankName,
+      input.kprTenorYears,
+    ]);
   },
 
   /**
@@ -440,23 +436,27 @@ export const TransactionsService = {
     file: File | null | undefined
   ) {
     const ext = resolveValidatedUploadExtension(file);
-    const supabase = await createSupabaseServerClient();
 
     // Pra-cek dokumen dan status pengajuan KPR sebelum upload ke Storage
-    const { data: existingDoc, error: docErr } = await supabase
-      .from('kpr_documents')
-      .select(
-        'id, status, kpr_application_id, kpr_applications!inner(booking_id, application_status)'
+    const existingResult = await withDatabaseUser(getDbPool(), actor.userId, (db) =>
+      db.query<{
+        id: string;
+        status: string;
+        kpr_application_id: string;
+        booking_id: string;
+        application_status: string;
+      }>(
+        `SELECT d.id, d.status, d.kpr_application_id,
+                k.booking_id, k.application_status
+         FROM public.kpr_documents AS d
+         INNER JOIN public.kpr_applications AS k ON k.id = d.kpr_application_id
+         WHERE d.id = $1 AND d.kpr_application_id = $2`,
+        [params.kprDocumentId, params.kprApplicationId]
       )
-      .eq('id', params.kprDocumentId)
-      .eq('kpr_application_id', params.kprApplicationId)
-      .single();
+    );
+    const existingDoc = existingResult.rows[0];
 
-    const kprRel = Array.isArray(existingDoc?.kpr_applications)
-      ? existingDoc?.kpr_applications[0]
-      : existingDoc?.kpr_applications;
-
-    if (docErr || !existingDoc || !kprRel || kprRel.booking_id !== params.bookingId) {
+    if (!existingDoc || existingDoc.booking_id !== params.bookingId) {
       throw new AppError({
         message: 'Item dokumen KPR tidak ditemukan atau Anda tidak berwenang mengakses pengajuan ini.',
         category: 'NOT_FOUND_ERROR',
@@ -465,9 +465,9 @@ export const TransactionsService = {
       });
     }
 
-    if (!['IN_PROGRESS', 'APPROVED'].includes(kprRel.application_status)) {
+    if (!['IN_PROGRESS', 'APPROVED'].includes(existingDoc.application_status)) {
       throw new AppError({
-        message: `Dokumen tidak dapat diunggah karena status pengajuan KPR adalah [${kprRel.application_status}].`,
+        message: `Dokumen tidak dapat diunggah karena status pengajuan KPR adalah [${existingDoc.application_status}].`,
         category: 'BUSINESS_RULE_ERROR',
         code: 'KPR_APPLICATION_CLOSED',
         statusCode: 422,
@@ -496,24 +496,20 @@ export const TransactionsService = {
     });
 
     try {
-      const { data, error } = await supabase
-        .from('kpr_documents')
-        .update({
-          status: 'UPLOADED',
-          file_path: uploaded.filePath,
-          file_name: uploaded.sanitizedFileName,
-          uploaded_by: actor.userId,
-          uploaded_at: new Date().toISOString(),
-        })
-        .eq('id', params.kprDocumentId)
-        .eq('kpr_application_id', params.kprApplicationId)
-        .neq('status', 'VERIFIED')
-        .select('*')
-        .single();
-
-      if (error || !data) {
-        throw translateDatabaseOrRpcError(error);
-      }
+      const data = await withDatabaseUser(getDbPool(), actor.userId, async (db) => {
+        const result = await db.query<Record<string, unknown>>(
+          `UPDATE public.kpr_documents
+           SET status = 'UPLOADED', file_path = $3, file_name = $4,
+               uploaded_by = $5, uploaded_at = CURRENT_TIMESTAMP,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = $1 AND kpr_application_id = $2 AND status <> 'VERIFIED'
+           RETURNING *`,
+          [params.kprDocumentId, params.kprApplicationId, uploaded.filePath, uploaded.sanitizedFileName, actor.userId]
+        );
+        const row = result.rows[0];
+        if (!row) throw new Error('KPR_DOCUMENT_UPDATE_FAILED');
+        return row;
+      });
 
       return data;
     } catch (dbErr) {
@@ -530,27 +526,40 @@ export const TransactionsService = {
     actor: AuthenticatedUserContext,
     input: z.infer<typeof verifyKprDocumentSchema>
   ) {
-    const supabase = await createSupabaseServerClient();
-
-    const { data: doc, error: fetchErr } = await supabase
-      .from('kpr_documents')
-      .select(
-        'id, kpr_application_id, document_name, status, file_path, kpr_applications!inner(id, reference_number, application_status, current_sales_id)'
+    const docResult = await withDatabaseUser(getDbPool(), actor.userId, (db) =>
+      db.query<{
+        id: string;
+        kpr_application_id: string;
+        document_name: string;
+        status: string;
+        file_path: string | null;
+        reference_number: string;
+        application_status: string;
+        current_sales_id: string;
+      }>(
+        `SELECT d.id, d.kpr_application_id, d.document_name, d.status,
+                d.file_path, k.reference_number, k.application_status,
+                k.current_sales_id
+         FROM public.kpr_documents AS d
+         INNER JOIN public.kpr_applications AS k ON k.id = d.kpr_application_id
+         WHERE d.id = $1`,
+        [input.kprDocumentId]
       )
-      .eq('id', input.kprDocumentId)
-      .single();
+    );
+    const doc = docResult.rows[0];
 
-    if (fetchErr || !doc) {
-      throw translateDatabaseOrRpcError(fetchErr);
+    if (!doc) {
+      throw new AppError({
+        message: 'Dokumen KPR tidak ditemukan.',
+        category: 'NOT_FOUND_ERROR',
+        code: 'KPR_DOCUMENT_NOT_FOUND',
+        statusCode: 404,
+      });
     }
 
-    const kprApp = Array.isArray(doc.kpr_applications)
-      ? doc.kpr_applications[0]
-      : doc.kpr_applications;
-
-    if (!kprApp || !['IN_PROGRESS', 'APPROVED'].includes(kprApp.application_status)) {
+    if (!['IN_PROGRESS', 'APPROVED'].includes(doc.application_status)) {
       throw new AppError({
-        message: `Dokumen tidak dapat diverifikasi karena pengajuan KPR berstatus [${kprApp?.application_status ?? 'UNKNOWN'}].`,
+        message: `Dokumen tidak dapat diverifikasi karena pengajuan KPR berstatus [${doc.application_status}].`,
         category: 'BUSINESS_RULE_ERROR',
         code: 'KPR_APPLICATION_NOT_OPEN_FOR_VERIFICATION',
         statusCode: 422,
@@ -577,22 +586,19 @@ export const TransactionsService = {
 
     const nowIso = new Date().toISOString();
 
-    const { data: updated, error: updErr } = await supabase
-      .from('kpr_documents')
-      .update({
-        status: input.decision,
-        verified_by: actor.userId,
-        verified_at: nowIso,
-        verification_notes: input.verificationNotes ?? null,
-      })
-      .eq('id', doc.id)
-      .neq('status', 'VERIFIED')
-      .select('*')
-      .single();
-
-    if (updErr || !updated) {
-      throw translateDatabaseOrRpcError(updErr);
-    }
+    const updated = await withDatabaseUser(getDbPool(), actor.userId, async (db) => {
+      const result = await db.query<Record<string, unknown> & { id: string; status: string; verification_notes: string | null }>(
+        `UPDATE public.kpr_documents
+         SET status = $2, verified_by = $3, verified_at = $4,
+             verification_notes = $5, updated_at = CURRENT_TIMESTAMP
+         WHERE id = $1 AND status <> 'VERIFIED'
+         RETURNING *`,
+        [doc.id, input.decision, actor.userId, nowIso, input.verificationNotes ?? null]
+      );
+      const row = result.rows[0];
+      if (!row) throw new Error('KPR_DOCUMENT_UPDATE_FAILED');
+      return row;
+    });
 
     await AuditSink.record({
       actorUserId: actor.userId,
@@ -611,18 +617,18 @@ export const TransactionsService = {
     });
 
     await NotificationSink.publishDirectSafe({
-      recipientUserId: kprApp.current_sales_id,
+      recipientUserId: doc.current_sales_id,
       notificationType: 'KPR_DOCUMENT_UPDATE',
       title:
         input.decision === 'VERIFIED'
-          ? `Dokumen KPR Terverifikasi (${kprApp.reference_number})`
-          : `Revisi Dokumen KPR Diperlukan (${kprApp.reference_number})`,
+          ? `Dokumen KPR Terverifikasi (${doc.reference_number})`
+          : `Revisi Dokumen KPR Diperlukan (${doc.reference_number})`,
       description:
         input.decision === 'VERIFIED'
           ? `Dokumen "${doc.document_name}" telah diverifikasi oleh Admin.`
           : `Dokumen "${doc.document_name}" perlu diperbaiki oleh Sales. Catatan: ${input.verificationNotes ?? '-'}`,
       referenceType: 'KPR',
-      referenceId: kprApp.id,
+      referenceId: doc.kpr_application_id,
       deduplicationKey: `KPR_DOC_REVIEW:${updated.id}:${input.decision}:${nowIso}`,
     });
 
@@ -633,74 +639,50 @@ export const TransactionsService = {
    * 7. Memajukan tahapan KPR pra-persetujuan & penjadwalan Akad secara atomik melalui RPC TX-09.
    */
   async advanceKprStageViaRpc(input: z.infer<typeof advanceKprPreApprovalStageSchema>) {
-    const supabase = await createSupabaseServerClient();
-
-    const { data, error } = await supabase.rpc('rpc_advance_kpr_stage', {
-      p_kpr_application_id: input.kprApplicationId,
-      p_target_stage: input.targetStage,
-      p_akad_scheduled_at: input.akadScheduledAt ?? null,
-      p_akad_location: input.akadLocation ?? null,
-      p_notary_name: input.notaryName ?? null,
-      p_notes: input.notes ?? null,
-    });
-
-    if (error) {
-      throw translateDatabaseOrRpcError(error);
-    }
-
-    return data as {
+    return callPostgresRpc<{
       kpr_application_id: string;
       from_stage: string;
       current_stage: string;
       application_status: string;
       updated_at: string;
-    };
+    }>(['ADMIN'], 'rpc_advance_kpr_stage', [
+      input.kprApplicationId,
+      input.targetStage,
+      input.akadScheduledAt ?? null,
+      input.akadLocation ?? null,
+      input.notaryName ?? null,
+      input.notes ?? null,
+    ]);
   },
 
   /**
    * 8. Mencatat keputusan persetujuan KPR bank (SP3K / Turun Plafon / Ditolak Bank) melalui RPC TX-04.
    */
   async recordKprApprovalViaRpc(input: z.infer<typeof recordKprApprovalSchema>) {
-    const supabase = await createSupabaseServerClient();
-
-    const { data, error } = await supabase.rpc('rpc_record_kpr_approval', {
-      p_kpr_application_id: input.kprApplicationId,
-      p_decision: input.decision,
-      p_sp3k_reference_number: input.sp3kReferenceNumber ?? null,
-      p_approved_loan_amount: input.approvedLoanAmount ?? null,
-      p_topup_dp_due_date: input.topupDpDueDate ?? null,
-      p_notes: input.notes ?? null,
-    });
-
-    if (error) {
-      throw translateDatabaseOrRpcError(error);
-    }
-
-    return data;
+    return callPostgresRpc(['ADMIN'], 'rpc_record_kpr_approval', [
+      input.kprApplicationId,
+      input.decision,
+      input.sp3kReferenceNumber ?? null,
+      input.approvedLoanAmount ?? null,
+      input.topupDpDueDate ?? null,
+      input.notes ?? null,
+    ]);
   },
 
   /**
    * 9. Mencatat pembatalan pengajuan KPR oleh konsumen secara atomik melalui RPC TX-10.
    */
   async cancelKprByCustomerViaRpc(input: z.infer<typeof cancelKprByCustomerSchema>) {
-    const supabase = await createSupabaseServerClient();
-
-    const { data, error } = await supabase.rpc('rpc_cancel_kpr_by_customer', {
-      p_kpr_application_id: input.kprApplicationId,
-      p_cancellation_reason: input.cancellationReason,
-      p_notes: input.notes ?? null,
-    });
-
-    if (error) {
-      throw translateDatabaseOrRpcError(error);
-    }
-
-    return data as {
+    return callPostgresRpc<{
       kpr_application_id: string;
       application_status: 'CANCELLED_BY_CUSTOMER';
       current_stage: string;
       cancelled_at: string;
-    };
+    }>(['ADMIN'], 'rpc_cancel_kpr_by_customer', [
+      input.kprApplicationId,
+      input.cancellationReason,
+      input.notes ?? null,
+    ]);
   },
 
   /**
@@ -722,17 +704,25 @@ export const TransactionsService = {
     }
 
     const ext = resolveValidatedUploadExtension(proofFile);
-    const supabase = await createSupabaseServerClient();
+    const actor = await requireAuthContext(['ADMIN']);
 
     // Pra-cek KPR & hitung sequence_number berikutnya sebelum mengunggah ke Storage
-    const { data: kpr, error: kprErr } = await supabase
-      .from('kpr_applications')
-      .select('id, booking_id, application_status, remaining_undisbursed_amount')
-      .eq('id', input.kprApplicationId)
-      .eq('booking_id', input.bookingId)
-      .single();
+    const kprResult = await withDatabaseUser(getDbPool(), actor.userId, (db) =>
+      db.query<{
+        id: string;
+        booking_id: string;
+        application_status: string;
+        remaining_undisbursed_amount: number | string;
+      }>(
+        `SELECT id, booking_id, application_status, remaining_undisbursed_amount
+         FROM public.kpr_applications
+         WHERE id = $1 AND booking_id = $2`,
+        [input.kprApplicationId, input.bookingId]
+      )
+    );
+    const kpr = kprResult.rows[0];
 
-    if (kprErr || !kpr) {
+    if (!kpr) {
       throw new AppError({
         message: 'Pengajuan KPR tidak ditemukan untuk Booking tersebut.',
         category: 'NOT_FOUND_ERROR',
@@ -759,18 +749,17 @@ export const TransactionsService = {
       });
     }
 
-    const { data: latestDisb, error: seqErr } = await supabase
-      .from('kpr_disbursements')
-      .select('sequence_number')
-      .eq('kpr_application_id', kpr.id)
-      .order('sequence_number', { ascending: false })
-      .limit(1);
-
-    if (seqErr) {
-      throw translateDatabaseOrRpcError(seqErr);
-    }
-
-    const nextSeq = Number(latestDisb?.[0]?.sequence_number ?? 0) + 1;
+    const sequenceResult = await withDatabaseUser(getDbPool(), actor.userId, (db) =>
+      db.query<{ sequence_number: number | string }>(
+        `SELECT sequence_number
+         FROM public.kpr_disbursements
+         WHERE kpr_application_id = $1
+         ORDER BY sequence_number DESC
+         LIMIT 1`,
+        [kpr.id]
+      )
+    );
+    const nextSeq = Number(sequenceResult.rows[0]?.sequence_number ?? 0) + 1;
 
     const storagePath = buildKprDisbursementProofStoragePath({
       bookingId: input.bookingId,
@@ -785,21 +774,15 @@ export const TransactionsService = {
     });
 
     try {
-      const { data, error } = await supabase.rpc('rpc_record_kpr_disbursement', {
-        p_kpr_application_id: input.kprApplicationId,
-        p_tranche_type: input.trancheType,
-        p_disbursement_reference: input.disbursementReference,
-        p_disbursed_amount: input.disbursedAmount,
-        p_disbursement_date: input.disbursementDate,
-        p_proof_file_path: uploaded.filePath,
-        p_notes: input.notes ?? null,
-      });
-
-      if (error) {
-        throw translateDatabaseOrRpcError(error);
-      }
-
-      return data;
+      return await callPostgresRpc(['ADMIN'], 'rpc_record_kpr_disbursement', [
+        input.kprApplicationId,
+        input.trancheType,
+        input.disbursementReference,
+        input.disbursedAmount,
+        input.disbursementDate,
+        uploaded.filePath,
+        input.notes ?? null,
+      ]);
     } catch (rpcErr) {
       await PrivateStorageService.rollbackOrphanedUploadSafe(uploaded.filePath);
       throw rpcErr;
@@ -813,17 +796,20 @@ export const TransactionsService = {
     input: z.infer<typeof transitionDealStatusSchema>,
     contractPdfFile?: File | null
   ) {
-    const supabase = await createSupabaseServerClient();
+    const actor = await requireAuthContext(['ADMIN', 'SUPERVISOR', 'SALES']);
 
     // Pra-cek Deal & kesesuaian Booking sebelum mengunggah kontrak PDF ke Storage
-    const { data: deal, error: dealErr } = await supabase
-      .from('deals')
-      .select('id, booking_id, sales_outcome_status')
-      .eq('id', input.dealId)
-      .eq('booking_id', input.bookingId)
-      .single();
+    const dealResult = await withDatabaseUser(getDbPool(), actor.userId, (db) =>
+      db.query<{ id: string; booking_id: string; sales_outcome_status: string }>(
+        `SELECT id, booking_id, sales_outcome_status
+         FROM public.deals
+         WHERE id = $1 AND booking_id = $2`,
+        [input.dealId, input.bookingId]
+      )
+    );
+    const deal = dealResult.rows[0];
 
-    if (dealErr || !deal) {
+    if (!deal) {
       throw new AppError({
         message: 'Data Deal tidak ditemukan atau tidak cocok dengan Booking terkait.',
         category: 'NOT_FOUND_ERROR',
@@ -857,20 +843,14 @@ export const TransactionsService = {
     }
 
     try {
-      const { data, error } = await supabase.rpc('rpc_transition_deal_status', {
-        p_deal_id: input.dealId,
-        p_transition_action: input.transitionAction,
-        p_contract_doc_number: input.contractDocNumber ?? null,
-        p_contract_file_path: uploadedPath,
-        p_notary_name: input.notaryName ?? null,
-        p_notes: input.notes ?? null,
-      });
-
-      if (error) {
-        throw translateDatabaseOrRpcError(error);
-      }
-
-      return data;
+      return await callPostgresRpc(['ADMIN', 'SUPERVISOR', 'SALES'], 'rpc_transition_deal_status', [
+        input.dealId,
+        input.transitionAction,
+        input.contractDocNumber ?? null,
+        uploadedPath,
+        input.notaryName ?? null,
+        input.notes ?? null,
+      ]);
     } catch (rpcErr) {
       if (uploadedPath) {
         await PrivateStorageService.rollbackOrphanedUploadSafe(uploadedPath);
@@ -883,21 +863,13 @@ export const TransactionsService = {
    * 12. Membatalkan Booking atau Deal melalui RPC Atomik TX-06 (rpc_cancel_booking_or_deal).
    */
   async cancelBookingOrDealViaRpc(input: z.infer<typeof cancelBookingOrDealSchema>) {
-    const supabase = await createSupabaseServerClient();
-
-    const { data, error } = await supabase.rpc('rpc_cancel_booking_or_deal', {
-      p_booking_id: input.bookingId,
-      p_cancellation_reason: input.cancellationReason,
-      p_refund_policy_type: input.refundPolicyType,
-      p_agreed_refund_amount: input.agreedRefundAmount,
-      p_notes: input.notes ?? null,
-    });
-
-    if (error) {
-      throw translateDatabaseOrRpcError(error);
-    }
-
-    return data;
+    return callPostgresRpc(['ADMIN'], 'rpc_cancel_booking_or_deal', [
+      input.bookingId,
+      input.cancellationReason,
+      input.refundPolicyType,
+      input.agreedRefundAmount,
+      input.notes ?? null,
+    ]);
   },
 
   /**
@@ -909,16 +881,18 @@ export const TransactionsService = {
     proofFile: File | null | undefined
   ) {
     const ext = resolveValidatedUploadExtension(proofFile);
-    const supabase = await createSupabaseServerClient();
 
-    const { data: existingRefund, error: refErr } = await supabase
-      .from('refund_transactions')
-      .select('id, booking_id, status')
-      .eq('id', input.refundTransactionId)
-      .eq('booking_id', input.bookingId)
-      .single();
+    const refundResult = await withDatabaseUser(getDbPool(), actor.userId, (db) =>
+      db.query<{ id: string; booking_id: string; status: string }>(
+        `SELECT id, booking_id, status
+         FROM public.refund_transactions
+         WHERE id = $1 AND booking_id = $2`,
+        [input.refundTransactionId, input.bookingId]
+      )
+    );
+    const existingRefund = refundResult.rows[0];
 
-    if (refErr || !existingRefund) {
+    if (!existingRefund) {
       throw new AppError({
         message: 'Catatan transaksi refund tidak ditemukan untuk Booking terkait.',
         category: 'NOT_FOUND_ERROR',
@@ -948,25 +922,28 @@ export const TransactionsService = {
     });
 
     try {
-      const { data, error } = await supabase
-        .from('refund_transactions')
-        .update({
-          refund_date: input.refundDate,
-          refund_method: input.refundMethod,
-          proof_file_path: uploaded.filePath,
-          status: 'COMPLETED',
-          processed_by_admin_id: actor.userId,
-          notes: input.notes ?? null,
-        })
-        .eq('id', input.refundTransactionId)
-        .eq('booking_id', input.bookingId)
-        .eq('status', 'PENDING_REFUND')
-        .select('*')
-        .single();
-
-      if (error || !data) {
-        throw translateDatabaseOrRpcError(error);
-      }
+      const data = await withDatabaseUser(getDbPool(), actor.userId, async (db) => {
+        const result = await db.query<Record<string, unknown> & { id: string }>(
+          `UPDATE public.refund_transactions
+           SET refund_date = $3, refund_method = $4, proof_file_path = $5,
+               status = 'COMPLETED', processed_by_admin_id = $6, notes = $7,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = $1 AND booking_id = $2 AND status = 'PENDING_REFUND'
+           RETURNING *`,
+          [
+            input.refundTransactionId,
+            input.bookingId,
+            input.refundDate,
+            input.refundMethod,
+            uploaded.filePath,
+            actor.userId,
+            input.notes ?? null,
+          ]
+        );
+        const row = result.rows[0];
+        if (!row) throw new Error('REFUND_UPDATE_FAILED');
+        return row;
+      });
 
       await AuditSink.record({
         actorUserId: actor.userId,

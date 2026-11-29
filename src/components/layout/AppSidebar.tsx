@@ -5,12 +5,9 @@
 
 import React from 'react';
 import Link from 'next/link';
-import { usePathname, useRouter } from 'next/navigation';
+import { usePathname } from 'next/navigation';
 import { BrandLogo } from './BrandLogo';
-import {
-  createIntentPrefetchHandlers,
-  createIntentPrefetcher,
-} from '@/lib/navigation/intent-prefetch';
+import { createIntentPrefetchHandlers } from '@/lib/navigation/intent-prefetch';
 import {
   Building2,
   LayoutDashboard,
@@ -19,6 +16,7 @@ import {
   FileCheck2,
   CreditCard,
   Landmark,
+  Calculator,
   Briefcase,
   BarChart3,
   UserCog,
@@ -53,6 +51,7 @@ export interface AppSidebarProps {
   onToggleCollapse: () => void;
   isMobileOpen: boolean;
   onCloseMobile: () => void;
+  prefetchRoute: (href: string) => void;
 }
 
 export function AppSidebar({
@@ -63,16 +62,9 @@ export function AppSidebar({
   onToggleCollapse,
   isMobileOpen,
   onCloseMobile,
+  prefetchRoute,
 }: AppSidebarProps) {
   const pathname = usePathname();
-  const router = useRouter();
-  const prefetchOnIntent = React.useMemo(
-    () =>
-      createIntentPrefetcher((href) => {
-        void router.prefetch(href);
-      }),
-    [router]
-  );
 
   const navGroups: NavGroupConfig[] = [
     {
@@ -164,6 +156,12 @@ export function AppSidebar({
           icon: Network,
           allowedRoles: ['ADMIN'],
         },
+        {
+          label: 'Keuangan & Komisi',
+          href: '/admin/finance',
+          icon: Calculator,
+          allowedRoles: ['ADMIN'],
+        },
       ],
     },
   ];
@@ -199,7 +197,7 @@ export function AppSidebar({
         <Link
           href="/dashboard"
           prefetch={false}
-          {...createIntentPrefetchHandlers('/dashboard', prefetchOnIntent)}
+          {...createIntentPrefetchHandlers('/dashboard', prefetchRoute)}
           onClick={onCloseMobile}
           className="flex min-w-0 items-center gap-3"
         >
@@ -262,7 +260,7 @@ export function AppSidebar({
                       <Link
                         href={item.href}
                         prefetch={false}
-                        {...createIntentPrefetchHandlers(item.href, prefetchOnIntent)}
+                        {...createIntentPrefetchHandlers(item.href, prefetchRoute)}
                         onClick={onCloseMobile}
                         title={collapsedMode ? item.label : undefined}
                         className={`group relative flex items-center justify-between rounded-md px-3 py-2 text-[13px] transition-colors ${
@@ -325,7 +323,7 @@ export function AppSidebar({
                 <Link
                   href={item.href}
                   prefetch={false}
-                  {...createIntentPrefetchHandlers(item.href, prefetchOnIntent)}
+                  {...createIntentPrefetchHandlers(item.href, prefetchRoute)}
                   onClick={onCloseMobile}
                   title={collapsedMode ? item.label : undefined}
                   className={`group relative flex items-center justify-between rounded-md px-3 py-2 text-[13px] transition-colors ${

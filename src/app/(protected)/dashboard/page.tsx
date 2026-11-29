@@ -1,12 +1,12 @@
 // Lokasi: src/app/(protected)/dashboard/page.tsx
 // Server Component Halaman Dashboard Role-Based (ADMIN, SUPERVISOR, SALES) dengan Data Riil Supabase Cloud
 
-import React from 'react';
 import dynamicImport from 'next/dynamic';
 import { after } from 'next/server';
 import { requirePageAuth } from '@/modules/identity/auth/auth.guards';
-import { createSupabaseServerClient } from '@/lib/supabase/server';
 import { ExecutiveMetricsService } from '@/modules/analytics/metrics.service';
+import { DashboardService } from '@/modules/analytics/dashboard.service';
+import { FinanceService } from '@/modules/finance/finance.service';
 import { ReminderSweepOrchestrator } from '@/modules/notifications-engine/reminder-sweep.orchestrator';
 import {
   getElapsedHoursSince,
@@ -64,9 +64,9 @@ export default async function DashboardPage({ searchParams }: DashboardPageProps
     return ReminderSweepOrchestrator.triggerThrottledOnAccessSweepSafe();
   });
 
-  const [metrics, supabase] = await Promise.all([
+  const [metrics, financeSummary] = await Promise.all([
     ExecutiveMetricsService.getStandardizedMetrics(),
-    createSupabaseServerClient(),
+    FinanceService.getDashboardSummary(user),
   ]);
 
   const forbiddenBanner =
@@ -83,58 +83,17 @@ export default async function DashboardPage({ searchParams }: DashboardPageProps
   // 1. ROLE: ADMIN (Seluruh Perusahaan)
   // ============================================================================
   if (user.systemRole === 'ADMIN') {
-    const [
-      teamsRes,
-      profilesRes,
-      leadsRes,
-      unitsRes,
-      bookingsRes,
-      pendingPaymentsRes,
-      pendingKprDocsRes,
-      kprAppsRes,
-      pendingRefundsRes,
-      dealsRes,
-    ] = await Promise.all([
-      supabase.from('teams').select('id, code, name, is_active').order('code'),
-      supabase.from('profiles').select('id, full_name, email'),
-      supabase
-        .from('leads')
-        .select('id, full_name, team_id, lead_temperature, pipeline_stage'),
-      supabase.from('units').select('id, unit_code'),
-      supabase
-        .from('bookings')
-        .select(
-          'id, reference_number, lead_id, unit_id, current_sales_id, team_id, booking_fee_amount, status, expires_at'
-        )
-        .order('booked_at', { ascending: false }),
-      supabase
-        .from('payment_records')
-        .select(
-          'id, reference_number, booking_id, paid_amount, payment_channel, submitted_at, verification_status'
-        )
-        .eq('verification_status', 'PENDING_VERIFICATION')
-        .order('submitted_at', { ascending: true }),
-      supabase
-        .from('kpr_documents')
-        .select(
-          'id, kpr_application_id, document_name, status, uploaded_at, verified_at, updated_at'
-        )
-        .in('status', ['UPLOADED', 'REVISION_REQUIRED'])
-        .order('updated_at', { ascending: false }),
-      supabase
-        .from('kpr_applications')
-        .select('id, reference_number, booking_id, bank_name, current_stage'),
-      supabase
-        .from('refund_transactions')
-        .select(
-          'id, reference_number, booking_id, refund_amount, refund_method, status, notes, created_at'
-        )
-        .eq('status', 'PENDING_REFUND')
-        .order('created_at', { ascending: false }),
-      supabase
-        .from('deals')
-        .select('id, team_id, sales_outcome_status, final_deal_value'),
-    ]);
+    const adminData = await DashboardService.getAdminData(user);
+    const teamsRes = { data: adminData.teams };
+    const profilesRes = { data: adminData.profiles };
+    const leadsRes = { data: adminData.leads };
+    const unitsRes = { data: adminData.units };
+    const bookingsRes = { data: adminData.bookings };
+    const pendingPaymentsRes = { data: adminData.pendingPayments };
+    const pendingKprDocsRes = { data: adminData.pendingKprDocs };
+    const kprAppsRes = { data: adminData.kprApps };
+    const pendingRefundsRes = { data: adminData.pendingRefunds };
+    const dealsRes = { data: adminData.deals };
 
     const profileMap = new Map(
       (profilesRes.data ?? []).map((p) => [p.id, p.full_name])
@@ -267,6 +226,7 @@ export default async function DashboardPage({ searchParams }: DashboardPageProps
         <AdminDashboardView
           adminFullName={user.fullName}
           metrics={metrics}
+          financeSummary={financeSummary}
           pendingPayments={pendingPayments}
           expiringBookings={expiringBookings}
           pendingKprDocs={pendingKprDocs}
@@ -281,80 +241,21 @@ export default async function DashboardPage({ searchParams }: DashboardPageProps
   // 2. ROLE: SUPERVISOR (Cakupan Tim Aktif)
   // ============================================================================
   if (user.systemRole === 'SUPERVISOR') {
-    const activeTeamId = user.activeTeamId;
-
-    const [
-      membershipsRes,
-      profilesRes,
-      staffDirRes,
-      leadsRes,
-      unitsRes,
-      projectsRes,
-      priceHistoriesRes,
-      siteVisitsRes,
-      bookingsRes,
-      tasksRes,
-      pendingPaymentsRes,
-      kprAppsRes,
-      kprDocsRes,
-      schedulesRes,
-    ] = await Promise.all([
-      activeTeamId
-        ? supabase
-            .from('team_memberships')
-            .select('profile_id, membership_role, is_active')
-            .eq('team_id', activeTeamId)
-            .eq('is_active', true)
-        : Promise.resolve({ data: [] }),
-      supabase.from('profiles').select('id, full_name, email, system_role'),
-      supabase
-        .from('v_staff_directory')
-        .select('profile_id, full_name, system_role'),
-      supabase
-        .from('leads')
-        .select(
-          'id, full_name, assigned_sales_id, lead_temperature, pipeline_stage'
-        ),
-      supabase.from('units').select('id, unit_code, project_id'),
-      supabase.from('property_projects').select('id, code, name'),
-      supabase
-        .from('unit_price_histories')
-        .select('id, unit_id, old_price, new_price, reason, changed_by, changed_at')
-        .order('changed_at', { ascending: false })
-        .limit(5),
-      supabase
-        .from('site_visits')
-        .select('id, sales_id, status'),
-      supabase
-        .from('bookings')
-        .select(
-          'id, reference_number, lead_id, unit_id, current_sales_id, status'
-        ),
-      supabase
-        .from('follow_up_tasks')
-        .select('id, assigned_sales_id, status'),
-      supabase
-        .from('payment_records')
-        .select(
-          'id, reference_number, booking_id, submitted_by_sales_id, paid_amount, submitted_at, verification_status'
-        )
-        .eq('verification_status', 'PENDING_VERIFICATION')
-        .order('submitted_at', { ascending: true }),
-      supabase
-        .from('kpr_applications')
-        .select(
-          'id, reference_number, booking_id, current_sales_id, bank_name, current_stage, application_status'
-        ),
-      supabase
-        .from('kpr_documents')
-        .select('id, kpr_application_id, document_name, status'),
-      supabase
-        .from('payment_schedules')
-        .select(
-          'id, booking_id, title, schedule_type, due_date, remaining_amount, status'
-        )
-        .in('status', ['OVERDUE', 'PARTIALLY_PAID']),
-    ]);
+    const supervisorData = await DashboardService.getSupervisorData(user);
+    const membershipsRes = { data: supervisorData.memberships };
+    const profilesRes = { data: supervisorData.profiles };
+    const staffDirRes = { data: supervisorData.staffDirectory };
+    const leadsRes = { data: supervisorData.leads };
+    const unitsRes = { data: supervisorData.units };
+    const projectsRes = { data: supervisorData.projects };
+    const priceHistoriesRes = { data: supervisorData.priceHistories };
+    const siteVisitsRes = { data: supervisorData.siteVisits };
+    const bookingsRes = { data: supervisorData.bookings };
+    const tasksRes = { data: supervisorData.tasks };
+    const pendingPaymentsRes = { data: supervisorData.pendingPayments };
+    const kprAppsRes = { data: supervisorData.kprApps };
+    const kprDocsRes = { data: supervisorData.kprDocs };
+    const schedulesRes = { data: supervisorData.schedules };
 
     const profileMap = new Map(
       (profilesRes.data ?? []).map((p) => [p.id, p])
@@ -554,6 +455,7 @@ export default async function DashboardPage({ searchParams }: DashboardPageProps
           teamName={user.activeTeamName ?? 'Tim Penjualan'}
           teamCode={user.activeTeamCode ?? 'TIM'}
           metrics={metrics}
+          financeSummary={financeSummary}
           activeTeamBookingsCount={activeTeamBookingsCount}
           teamOverdueTasksCount={teamOverdueTasksCount}
           memberWorkloads={memberWorkloads}
@@ -569,74 +471,19 @@ export default async function DashboardPage({ searchParams }: DashboardPageProps
   // ============================================================================
   // 3. ROLE: SALES (Cakupan Pribadi)
   // ============================================================================
-  const [
-    leadsRes,
-    projectsRes,
-    unitsRes,
-    priceHistoriesRes,
-    staffDirRes,
-    tasksRes,
-    siteVisitsRes,
-    bookingsRes,
-    schedulesRes,
-    kprAppsRes,
-    kprDocsRes,
-    paymentsRes,
-  ] = await Promise.all([
-    supabase
-      .from('leads')
-      .select(
-        'id, full_name, phone, lead_temperature, pipeline_stage, budget_amount, preferred_project_id'
-      )
-      .eq('assigned_sales_id', user.userId),
-    supabase.from('property_projects').select('id, code, name'),
-    supabase.from('units').select('id, unit_code, project_id'),
-    supabase
-      .from('unit_price_histories')
-      .select('id, unit_id, old_price, new_price, reason, changed_by, changed_at')
-      .order('changed_at', { ascending: false })
-      .limit(5),
-    supabase.from('v_staff_directory').select('profile_id, full_name'),
-    supabase
-      .from('follow_up_tasks')
-      .select(
-        'id, lead_id, related_schedule_id, related_kpr_application_id, title, description, due_at, priority, source_type, status'
-      )
-      .eq('assigned_sales_id', user.userId)
-      .in('status', ['OVERDUE', 'PENDING'])
-      .order('due_at', { ascending: true }),
-    supabase
-      .from('site_visits')
-      .select(
-        'id, lead_id, project_id, unit_id, scheduled_at, status, preparation_notes'
-      )
-      .eq('sales_id', user.userId)
-      .order('scheduled_at', { ascending: true })
-      .limit(8),
-    supabase
-      .from('bookings')
-      .select(
-        'id, reference_number, lead_id, unit_id, booking_fee_amount, status, expires_at'
-      )
-      .eq('current_sales_id', user.userId),
-    supabase.from('payment_schedules').select('id, title'),
-    supabase
-      .from('kpr_applications')
-      .select(
-        'id, reference_number, booking_id, bank_name, current_stage, application_status'
-      )
-      .eq('current_sales_id', user.userId),
-    supabase
-      .from('kpr_documents')
-      .select('id, kpr_application_id, status'),
-    supabase
-      .from('payment_records')
-      .select(
-        'id, reference_number, booking_id, paid_amount, verification_status, verification_notes, submitted_at'
-      )
-      .eq('submitted_by_sales_id', user.userId)
-      .order('submitted_at', { ascending: false }),
-  ]);
+  const salesData = await DashboardService.getSalesData(user);
+  const leadsRes = { data: salesData.leads };
+  const projectsRes = { data: salesData.projects };
+  const unitsRes = { data: salesData.units };
+  const priceHistoriesRes = { data: salesData.priceHistories };
+  const staffDirRes = { data: salesData.staffDirectory };
+  const tasksRes = { data: salesData.tasks };
+  const siteVisitsRes = { data: salesData.siteVisits };
+  const bookingsRes = { data: salesData.bookings };
+  const schedulesRes = { data: salesData.schedules };
+  const kprAppsRes = { data: salesData.kprApps };
+  const kprDocsRes = { data: salesData.kprDocs };
+  const paymentsRes = { data: salesData.payments };
 
   const leadMap = new Map((leadsRes.data ?? []).map((l) => [l.id, l]));
   const projectMap = new Map(
@@ -830,6 +677,7 @@ export default async function DashboardPage({ searchParams }: DashboardPageProps
         teamName={user.activeTeamName ?? 'Tim Penjualan'}
         teamCode={user.activeTeamCode ?? 'TIM'}
         metrics={metrics}
+        financeSummary={financeSummary}
         activeBookingsCount={activeBookingsCount}
         followUpTasks={followUpTasks}
         siteVisits={siteVisits}

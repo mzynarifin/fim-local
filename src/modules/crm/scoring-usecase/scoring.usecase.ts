@@ -1,8 +1,10 @@
 // Lokasi: src/modules/crm/scoring-usecase/scoring.usecase.ts
-// Level Topologis: L7 (Application Use-Case — Mengambil Data L3..L6 & Memanggil Kalkulator L0)
+// Kalkulasi skor Lead dengan sumber data PostgreSQL lokal.
 
 import 'server-only';
-import { createSupabaseServerClient } from '@/lib/supabase/server';
+
+import { getDbAdminPool } from '@/lib/db/pool';
+import { withSystemTransaction } from '@/lib/db/transaction';
 import { translateDatabaseOrRpcError } from '@/lib/errors/app-error';
 import { calculateProspectScore } from '@/modules/shared/scoring-calculator/prospect-scoring.calculator';
 import type {
@@ -14,10 +16,6 @@ import type {
 } from '@/types/database.types';
 
 export const ProspectScoringUseCase = {
-  /**
-   * Menghitung ulang skor dan temperatur satu Lead serta mencatat ke lead_score_histories
-   * apabila terjadi perubahan skor atau temperatur.
-   */
   async recalculateAndPersistForLead(
     leadId: string,
     triggerSource:
@@ -26,124 +24,116 @@ export const ProspectScoringUseCase = {
       | 'SITE_VISIT_UPDATE'
       | 'CATALOG_PRICE_CHANGE'
   ) {
-    const supabase = await createSupabaseServerClient();
+    try {
+      return await withSystemTransaction(getDbAdminPool(), async (db) => {
+        const leadResult = await db.query<{
+          id: string;
+          budget_amount: number | string;
+          preferred_project_id: string | null;
+          preferred_property_type_id: string | null;
+          purchase_timeline: string;
+          payment_readiness: string;
+          prospect_score: number;
+          lead_temperature: string;
+        }>(
+          `SELECT id, budget_amount, preferred_project_id, preferred_property_type_id,
+                  purchase_timeline, payment_readiness, prospect_score, lead_temperature
+           FROM public.leads WHERE id = $1`,
+          [leadId]
+        );
+        const lead = leadResult.rows[0];
+        if (!lead) throw new Error('LEAD_NOT_FOUND');
 
-    // 1. Ambil profil kualifikasi Lead
-    const { data: lead, error: leadError } = await supabase
-      .from('leads')
-      .select(
-        'id, budget_amount, preferred_project_id, preferred_property_type_id, purchase_timeline, payment_readiness, prospect_score, lead_temperature'
-      )
-      .eq('id', leadId)
-      .single();
-
-    if (leadError || !lead) {
-      throw translateDatabaseOrRpcError(leadError);
-    }
-
-    // 2. Cari harga unit AVAILABLE termurah sesuai preferensi Proyek/Tipe Lead (atau seluruh katalog jika belum spesifik)
-    let unitQuery = supabase
-      .from('units')
-      .select('catalog_price')
-      .eq('status', 'AVAILABLE')
-      .order('catalog_price', { ascending: true })
-      .limit(1);
-
-    if (lead.preferred_property_type_id) {
-      unitQuery = unitQuery.eq('property_type_id', lead.preferred_property_type_id);
-    } else if (lead.preferred_project_id) {
-      unitQuery = unitQuery.eq('project_id', lead.preferred_project_id);
-    }
-
-    const { data: minUnitRows, error: unitErr } = await unitQuery;
-    if (unitErr) {
-      throw translateDatabaseOrRpcError(unitErr);
-    }
-    const referenceMinUnitPrice =
-      minUnitRows && minUnitRows[0] ? Number(minUnitRows[0].catalog_price) : null;
-
-    // 3. Ambil respons komunikasi terakhir dari lead_activities
-    const { data: latestActivityRows, error: actErr } = await supabase
-      .from('lead_activities')
-      .select('customer_response')
-      .eq('lead_id', leadId)
-      .order('interaction_at', { ascending: false })
-      .limit(1);
-
-    if (actErr) {
-      throw translateDatabaseOrRpcError(actErr);
-    }
-
-    const latestInteractionResponse =
-      (latestActivityRows?.[0]?.customer_response as InteractionResponse | undefined) ??
-      null;
-
-    // 4. Ambil Site Visit terakhir yang COMPLETED atau SCHEDULED
-    const { data: latestVisitRows, error: visitErr } = await supabase
-      .from('site_visits')
-      .select('status, customer_interest_outcome')
-      .eq('lead_id', leadId)
-      .in('status', ['COMPLETED', 'SCHEDULED'])
-      .order('scheduled_at', { ascending: false })
-      .limit(1);
-
-    if (visitErr) {
-      throw translateDatabaseOrRpcError(visitErr);
-    }
-
-    const latestSiteVisit = latestVisitRows?.[0]
-      ? {
-          status: latestVisitRows[0].status as SiteVisitStatus,
-          outcome:
-            (latestVisitRows[0].customer_interest_outcome as SiteVisitOutcome | null) ??
-            null,
+        const unitValues: string[] = [];
+        let unitFilter = '';
+        if (lead.preferred_property_type_id) {
+          unitValues.push(lead.preferred_property_type_id);
+          unitFilter = `AND property_type_id = $${unitValues.length}`;
+        } else if (lead.preferred_project_id) {
+          unitValues.push(lead.preferred_project_id);
+          unitFilter = `AND project_id = $${unitValues.length}`;
         }
-      : null;
+        const minUnitResult = await db.query<{ catalog_price: number | string }>(
+          `SELECT catalog_price
+           FROM public.units
+           WHERE status = 'AVAILABLE' ${unitFilter}
+           ORDER BY catalog_price ASC
+           LIMIT 1`,
+          unitValues
+        );
+        const referenceMinUnitPrice = minUnitResult.rows[0]
+          ? Number(minUnitResult.rows[0].catalog_price)
+          : null;
 
-    // 5. Panggil Kalkulator Murni L0 (Tanpa akses DB di dalam kalkulator)
-    const scoringResult = calculateProspectScore({
-      budgetAmount: Number(lead.budget_amount),
-      referenceMinUnitPrice,
-      purchaseTimeline: lead.purchase_timeline as PurchaseTimeline,
-      paymentReadiness: lead.payment_readiness as PaymentReadiness,
-      latestInteractionResponse,
-      latestSiteVisit,
-    });
+        const [activityResult, visitResult] = await Promise.all([
+          db.query<{ customer_response: InteractionResponse }>(
+            `SELECT customer_response
+             FROM public.lead_activities
+             WHERE lead_id = $1
+             ORDER BY interaction_at DESC
+             LIMIT 1`,
+            [leadId]
+          ),
+          db.query<{ status: SiteVisitStatus; customer_interest_outcome: SiteVisitOutcome | null }>(
+            `SELECT status, customer_interest_outcome
+             FROM public.site_visits
+             WHERE lead_id = $1 AND status IN ('COMPLETED', 'SCHEDULED')
+             ORDER BY scheduled_at DESC
+             LIMIT 1`,
+            [leadId]
+          ),
+        ]);
 
-    // 6. Perbarui tabel leads
-    const { error: updateError } = await supabase
-      .from('leads')
-      .update({
-        prospect_score: scoringResult.totalScore,
-        lead_temperature: scoringResult.temperature,
-        score_breakdown: scoringResult.breakdown as unknown as Record<string, unknown>,
-      })
-      .eq('id', leadId);
+        const latestSiteVisit = visitResult.rows[0]
+          ? {
+              status: visitResult.rows[0].status,
+              outcome: visitResult.rows[0].customer_interest_outcome,
+            }
+          : null;
+        const scoringResult = calculateProspectScore({
+          budgetAmount: Number(lead.budget_amount),
+          referenceMinUnitPrice,
+          purchaseTimeline: lead.purchase_timeline as PurchaseTimeline,
+          paymentReadiness: lead.payment_readiness as PaymentReadiness,
+          latestInteractionResponse: activityResult.rows[0]?.customer_response ?? null,
+          latestSiteVisit,
+        });
 
-    if (updateError) {
-      throw translateDatabaseOrRpcError(updateError);
-    }
+        await db.query(
+          `UPDATE public.leads
+           SET prospect_score = $2,
+               lead_temperature = $3,
+               score_breakdown = $4::jsonb,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = $1`,
+          [leadId, scoringResult.totalScore, scoringResult.temperature, JSON.stringify(scoringResult.breakdown)]
+        );
 
-    // 7. Jika skor atau temperatur berubah, catat ke lead_score_histories
-    if (
-      lead.prospect_score !== scoringResult.totalScore ||
-      lead.lead_temperature !== scoringResult.temperature
-    ) {
-      const { error: histErr } = await supabase.from('lead_score_histories').insert({
-        lead_id: leadId,
-        old_score: lead.prospect_score,
-        new_score: scoringResult.totalScore,
-        old_temperature: lead.lead_temperature,
-        new_temperature: scoringResult.temperature,
-        score_breakdown: scoringResult.breakdown as unknown as Record<string, unknown>,
-        trigger_source: triggerSource,
+        if (
+          lead.prospect_score !== scoringResult.totalScore ||
+          lead.lead_temperature !== scoringResult.temperature
+        ) {
+          await db.query(
+            `INSERT INTO public.lead_score_histories
+               (lead_id, old_score, new_score, old_temperature, new_temperature,
+                score_breakdown, trigger_source)
+             VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)`,
+            [
+              leadId,
+              lead.prospect_score,
+              scoringResult.totalScore,
+              lead.lead_temperature,
+              scoringResult.temperature,
+              JSON.stringify(scoringResult.breakdown),
+              triggerSource,
+            ]
+          );
+        }
+
+        return scoringResult;
       });
-
-      if (histErr) {
-        throw translateDatabaseOrRpcError(histErr);
-      }
+    } catch (error) {
+      throw translateDatabaseOrRpcError(error);
     }
-
-    return scoringResult;
   },
 };

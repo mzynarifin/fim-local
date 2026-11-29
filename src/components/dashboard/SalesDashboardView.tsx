@@ -3,7 +3,7 @@
 
 'use client';
 
-import React, { useState } from 'react';
+import { useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
@@ -23,6 +23,7 @@ import {
   MessageSquare,
 } from 'lucide-react';
 import type { StandardizedExecutiveMetrics } from '@/modules/analytics/metrics.service';
+import type { FinanceDashboardSummary } from '@/modules/finance/finance.service';
 import { formatRupiah, formatDateTimeID } from '@/lib/utils/format';
 import { completeFollowUpTaskAction } from '@/modules/crm/crm.actions';
 import { KpiCard } from '@/components/ui/KpiCard';
@@ -128,6 +129,7 @@ export interface SalesDashboardViewProps {
   teamName: string;
   teamCode: string;
   metrics: StandardizedExecutiveMetrics;
+  financeSummary: FinanceDashboardSummary;
   activeBookingsCount: number;
   followUpTasks: SalesFollowUpTaskItem[];
   siteVisits: SalesSiteVisitItem[];
@@ -160,6 +162,7 @@ export function SalesDashboardView({
   teamName,
   teamCode,
   metrics,
+  financeSummary,
   activeBookingsCount,
   followUpTasks,
   siteVisits,
@@ -273,9 +276,9 @@ export function SalesDashboardView({
         />
 
         <KpiCard
-          label="Closing Saya (CLOSED_WON)"
-          value={`${metrics.salesAndContracts.salesClosingsCount} Unit`}
-          subtext={`Total: ${formatRupiah(metrics.salesAndContracts.totalContractedSalesValue)}`}
+          label="Komisi Closing Saya"
+          value={formatRupiah(financeSummary.estimatedDeveloperCommission)}
+          subtext={`Total Nilai Transaksi Properti ${formatRupiah(financeSummary.totalTransactionValue)} · Diterima ${formatRupiah(financeSummary.commissionReceived)} · Belum diterima ${formatRupiah(financeSummary.commissionPending)}`}
           icon={<Briefcase className="h-4 w-4" strokeWidth={1.75} />}
           tone="success"
         />

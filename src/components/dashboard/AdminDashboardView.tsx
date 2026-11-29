@@ -3,7 +3,7 @@
 
 'use client';
 
-import React, { useState } from 'react';
+import { useState } from 'react';
 import Link from 'next/link';
 import {
   Briefcase,
@@ -17,6 +17,7 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import type { StandardizedExecutiveMetrics } from '@/modules/analytics/metrics.service';
+import type { FinanceDashboardSummary } from '@/modules/finance/finance.service';
 import { formatRupiah, formatDateTimeID } from '@/lib/utils/format';
 import { KpiCard } from '@/components/ui/KpiCard';
 import {
@@ -93,6 +94,7 @@ export interface AdminTeamSummaryItem {
 export interface AdminDashboardViewProps {
   adminFullName: string;
   metrics: StandardizedExecutiveMetrics;
+  financeSummary: FinanceDashboardSummary;
   pendingPayments: AdminPendingPaymentItem[];
   expiringBookings: AdminExpiringBookingItem[];
   pendingKprDocs: AdminPendingKprDocItem[];
@@ -105,6 +107,7 @@ type QueueTabKey = 'payments' | 'bookings' | 'kpr_docs' | 'refunds';
 export function AdminDashboardView({
   adminFullName,
   metrics,
+  financeSummary,
   pendingPayments,
   expiringBookings,
   pendingKprDocs,
@@ -150,25 +153,25 @@ export function AdminDashboardView({
       {/* 4 Kartu KPI Utama */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <KpiCard
-          label="Nilai Kontrak"
-          value={formatRupiah(metrics.salesAndContracts.totalContractedSalesValue)}
+          label="Total Nilai Transaksi Properti"
+          value={formatRupiah(financeSummary.totalTransactionValue)}
           subtext={`${metrics.salesAndContracts.salesClosingsCount} Closing • ${metrics.salesAndContracts.activeUnderContractCount} Kontrak Aktif`}
           icon={<Briefcase className="h-4 w-4" strokeWidth={1.75} />}
           tone="default"
         />
 
         <KpiCard
-          label="Kas Masuk Bersih"
-          value={formatRupiah(metrics.finance.netVerifiedCashInflow)}
-          subtext={`Gross: ${formatRupiah(metrics.finance.grossVerifiedCashInflow)} • Refund: ${formatRupiah(metrics.finance.totalRefundedOutflow)}`}
+          label="Komisi Diterima dari Developer"
+          value={formatRupiah(financeSummary.commissionReceived)}
+          subtext={`Estimasi total: ${formatRupiah(financeSummary.estimatedDeveloperCommission)} · Belum diterima: ${formatRupiah(financeSummary.commissionPending)}`}
           icon={<Wallet className="h-4 w-4" strokeWidth={1.75} />}
           tone="success"
         />
 
         <KpiCard
-          label="Piutang & Overdue"
-          value={formatRupiah(metrics.finance.outstandingReceivablesTotal)}
-          subtext={`Overdue: ${formatRupiah(metrics.finance.overdueReceivablesAmount)}`}
+          label="Komisi Belum Diterima"
+          value={formatRupiah(financeSummary.commissionPending)}
+          subtext={`Pembayaran konsumen terlambat: ${formatRupiah(financeSummary.customerPayments.overdueCustomerBills)}`}
           icon={<AlertTriangle className="h-4 w-4" strokeWidth={1.75} />}
           tone={metrics.finance.overdueReceivablesAmount > 0 ? 'warning' : 'default'}
         />
@@ -197,6 +200,35 @@ export function AdminDashboardView({
             ) : undefined
           }
         />
+      </div>
+
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+        <Card>
+          <CardHeader><CardTitle>Alokasi Komisi</CardTitle><Wallet className="h-4 w-4 text-[#14532D]" strokeWidth={1.75} /></CardHeader>
+          <CardContent className="space-y-2 text-xs">
+            <div className="flex justify-between"><span className="text-[#64748B]">Sales</span><span className="font-semibold tabular-nums">{formatRupiah(financeSummary.salesAllocation)}</span></div>
+            <div className="flex justify-between"><span className="text-[#64748B]">Supervisor Tim</span><span className="font-semibold tabular-nums">{formatRupiah(financeSummary.supervisorAllocation)}</span></div>
+            <div className="flex justify-between border-t border-[#F1F5F9] pt-2"><span className="font-semibold">Bagian Perusahaan</span><span className="font-bold text-[#14532D] tabular-nums">{formatRupiah(financeSummary.companyAllocation)}</span></div>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader><CardTitle>Ringkasan Pembayaran Konsumen</CardTitle><Wallet className="h-4 w-4 text-[#14532D]" strokeWidth={1.75} /></CardHeader>
+          <CardContent className="space-y-2 text-xs">
+            <div className="flex justify-between"><span className="text-[#64748B]">Pembayaran Terverifikasi</span><span className="font-semibold tabular-nums">{formatRupiah(financeSummary.customerPayments.verifiedTotal)}</span></div>
+            <div className="flex justify-between"><span className="text-[#64748B]">Pembayaran Bersih Terverifikasi</span><span className="font-semibold tabular-nums">{formatRupiah(financeSummary.customerPayments.netVerifiedTotal)}</span></div>
+            <div className="flex justify-between"><span className="text-[#64748B]">Sisa Tagihan Konsumen</span><span className="font-semibold tabular-nums">{formatRupiah(financeSummary.customerPayments.outstandingCustomerBills)}</span></div>
+          </CardContent>
+        </Card>
+        {financeSummary.salaryEstimate && (
+          <Card>
+            <CardHeader><CardTitle>Estimasi Beban Gaji Bulanan</CardTitle><Briefcase className="h-4 w-4 text-[#14532D]" strokeWidth={1.75} /></CardHeader>
+            <CardContent className="space-y-2 text-xs">
+              <div className="flex justify-between"><span className="text-[#64748B]">Sales</span><span className="font-semibold tabular-nums">{formatRupiah(financeSummary.salaryEstimate.salesSalaryEstimate)}</span></div>
+              <div className="flex justify-between"><span className="text-[#64748B]">Supervisor</span><span className="font-semibold tabular-nums">{formatRupiah(financeSummary.salaryEstimate.supervisorSalaryEstimate)}</span></div>
+              <div className="flex justify-between border-t border-[#F1F5F9] pt-2"><span className="font-semibold">Total Estimasi</span><span className="font-bold text-[#14532D] tabular-nums">{formatRupiah(financeSummary.salaryEstimate.totalSalaryEstimate)}</span></div>
+            </CardContent>
+          </Card>
+        )}
       </div>
 
       {/* Panel Antrean Tindakan Admin */}
@@ -592,7 +624,7 @@ export function AdminDashboardView({
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
                 <p className="text-xs font-medium text-[#64748B]">
-                  Total Plafon KPR Disetujui
+                  Plafon KPR Konsumen
                 </p>
                 <p className="mt-1 text-lg font-bold text-[#0F172A] tabular-nums">
                   {formatRupiah(metrics.kprDisbursementSummary.totalApprovedLoanPlafond)}
@@ -601,7 +633,7 @@ export function AdminDashboardView({
 
               <div className="rounded-lg border border-[#A7F3D0] bg-[#ECFDF5]/50 p-3.5">
                 <p className="text-xs font-medium text-[#047857]">
-                  Pencairan Utama (Primary / Akad)
+                  Monitoring Pencairan KPR Konsumen (Primary / Akad)
                 </p>
                 <p className="mt-1 text-lg font-bold text-[#047857] tabular-nums">
                   {formatRupiah(metrics.kprDisbursementSummary.totalPrimaryDisbursed)}
@@ -610,7 +642,7 @@ export function AdminDashboardView({
 
               <div className="rounded-lg border border-[#BFDBFE] bg-[#EFF6FF]/50 p-3.5">
                 <p className="text-xs font-medium text-[#1D4ED8]">
-                  Pencairan Bertahap / Retensi (Subsequent)
+                  Monitoring Pencairan KPR Konsumen (Subsequent)
                 </p>
                 <p className="mt-1 text-lg font-bold text-[#1D4ED8] tabular-nums">
                   {formatRupiah(metrics.kprDisbursementSummary.totalSubsequentDisbursed)}
@@ -660,7 +692,7 @@ export function AdminDashboardView({
                     <th className="px-4 py-3 text-right">Prospek HOT</th>
                     <th className="px-4 py-3 text-right">Booking Aktif</th>
                     <th className="px-4 py-3 text-right">Closing (WON)</th>
-                    <th className="px-4 py-3 text-right">Nilai Kontrak</th>
+                    <th className="px-4 py-3 text-right">Total Nilai Transaksi Properti</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#E2E8F0]">

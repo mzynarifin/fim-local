@@ -168,9 +168,9 @@ export async function reassignLeadAction(rawInput: unknown) {
   return executeSafeServerAction(
     { module: 'crm', action: 'reassignLeadAction' },
     async () => {
-      await requireActionAuth(['ADMIN', 'SUPERVISOR']);
+      const actor = await requireActionAuth(['ADMIN', 'SUPERVISOR']);
       const validated = reassignLeadSchema.parse(rawInput);
-      const data = await LeadAssignmentUseCase.reassignLeadAtomically(validated);
+      const data = await LeadAssignmentUseCase.reassignLeadAtomically(actor, validated);
       revalidatePath('/leads');
       revalidatePath(`/leads/${validated.leadId}`);
       revalidatePath('/bookings');

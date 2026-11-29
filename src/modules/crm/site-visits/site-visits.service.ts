@@ -1,82 +1,187 @@
 // Lokasi: src/modules/crm/site-visits/site-visits.service.ts
-// Level Topologis: L6 / L7 (Service Layer untuk Modul M — Site Visit Management)
 
 import 'server-only';
-import { createSupabaseServerClient } from '@/lib/supabase/server';
+
+import { getDbPool } from '@/lib/db/pool';
+import { withDatabaseUser } from '@/lib/db/transaction';
 import { AppError, translateDatabaseOrRpcError } from '@/lib/errors/app-error';
 import { assertResourceOwnership } from '@/modules/identity/auth/auth.guards';
 import { ProspectScoringUseCase } from '@/modules/crm/scoring-usecase/scoring.usecase';
 import type { AuthenticatedUserContext } from '@/types/database.types';
+import type {
+  SiteVisitLeadOption,
+  SiteVisitProjectOption,
+  SiteVisitRowDto,
+  SiteVisitUnitOption,
+} from '@/components/site-visits/SiteVisitsWorkspaceClient';
+import type { SiteVisitOutcome, SiteVisitStatus } from '@/types/database.types';
 import type { z } from 'zod';
 import type { completeSiteVisitSchema, scheduleSiteVisitSchema } from '../crm.schemas';
 
 export const SiteVisitsService = {
+  async getWorkspace(actor: AuthenticatedUserContext): Promise<{
+    siteVisits: SiteVisitRowDto[];
+    leads: SiteVisitLeadOption[];
+    projects: SiteVisitProjectOption[];
+    availableUnits: SiteVisitUnitOption[];
+  }> {
+    return withDatabaseUser(getDbPool(), actor.userId, async (db) => {
+      const [visits, leads, projects, units, staff] = await Promise.all([
+        db.query<{
+          id: string;
+          lead_id: string;
+          sales_id: string;
+          project_id: string;
+          unit_id: string | null;
+          scheduled_at: string;
+          preparation_notes: string | null;
+          status: string;
+          customer_interest_outcome: string | null;
+          evaluation_notes: string | null;
+          completed_at: string | null;
+          lead_name: string | null;
+          lead_phone: string | null;
+          project_name: string | null;
+          unit_code: string | null;
+          sales_name: string | null;
+          active_team_code: string | null;
+        }>(
+          `SELECT sv.id, sv.lead_id, sv.sales_id, sv.project_id, sv.unit_id,
+                  sv.scheduled_at, sv.preparation_notes, sv.status,
+                  sv.customer_interest_outcome, sv.evaluation_notes, sv.completed_at,
+                  l.full_name AS lead_name, l.phone AS lead_phone,
+                  pp.name AS project_name, u.unit_code,
+                  sd.full_name AS sales_name, sd.active_team_code
+           FROM public.site_visits sv
+           LEFT JOIN public.leads l ON l.id = sv.lead_id
+           LEFT JOIN public.property_projects pp ON pp.id = sv.project_id
+           LEFT JOIN public.units u ON u.id = sv.unit_id
+           LEFT JOIN public.v_staff_directory sd ON sd.profile_id = sv.sales_id
+           ORDER BY sv.scheduled_at DESC`
+        ),
+        db.query<SiteVisitLeadOption & { preferred_project_id: string | null }>(
+          `SELECT id, full_name AS "fullName", phone,
+                  preferred_project_id
+           FROM public.leads ORDER BY full_name ASC`
+        ),
+        db.query<SiteVisitProjectOption>(
+          `SELECT id, code, name FROM public.property_projects ORDER BY code ASC`
+        ),
+        db.query<SiteVisitUnitOption & { status: string }>(
+          `SELECT id, project_id AS "projectId", unit_code AS "unitCode",
+                  block_number AS "blockNumber", status
+           FROM public.units ORDER BY unit_code ASC`
+        ),
+        db.query<{ profile_id: string; full_name: string; active_team_code: string | null }>(
+          `SELECT profile_id, full_name, active_team_code FROM public.v_staff_directory`
+        ),
+      ]);
+
+      const leadOptions: SiteVisitLeadOption[] = leads.rows.map((lead) => ({
+        id: lead.id,
+        fullName: lead.fullName,
+        phone: lead.phone,
+        preferredProjectId: lead.preferred_project_id,
+      }));
+      const projectOptions = projects.rows;
+      const staffMap = new Map(staff.rows.map((item) => [item.profile_id, item]));
+
+      return {
+        siteVisits: visits.rows.map((visit) => ({
+          id: visit.id,
+          leadId: visit.lead_id,
+          leadName: visit.lead_name ?? 'Prospek FIM',
+          leadPhone: visit.lead_phone ?? '-',
+          salesId: visit.sales_id,
+          salesName: visit.sales_name ?? staffMap.get(visit.sales_id)?.full_name ?? 'Sales FIM',
+          teamCode: visit.active_team_code ?? staffMap.get(visit.sales_id)?.active_team_code ?? '-',
+          projectId: visit.project_id,
+          projectName: visit.project_name ?? 'Proyek FIM',
+          unitId: visit.unit_id,
+          unitCode: visit.unit_code,
+          scheduledAt: visit.scheduled_at,
+          preparationNotes: visit.preparation_notes,
+          status: visit.status as SiteVisitStatus,
+          outcome: visit.customer_interest_outcome as SiteVisitOutcome | null,
+          evaluationNotes: visit.evaluation_notes,
+          completedAt: visit.completed_at,
+        })),
+        leads: leadOptions,
+        projects: projectOptions,
+        availableUnits: units.rows
+          .filter((unit) => unit.status === 'AVAILABLE')
+          .map((unit) => ({
+            id: unit.id,
+            projectId: unit.projectId,
+            unitCode: unit.unitCode,
+            blockNumber: unit.blockNumber,
+          })),
+      };
+    });
+  },
+
   async scheduleSiteVisit(
     actor: AuthenticatedUserContext,
     input: z.infer<typeof scheduleSiteVisitSchema>
   ) {
-    const supabase = await createSupabaseServerClient();
+    let visit: Record<string, unknown> & { id: string; lead_id: string };
+    try {
+      visit = await withDatabaseUser(getDbPool(), actor.userId, async (db) => {
+        const leadResult = await db.query<{
+          id: string;
+          assigned_sales_id: string;
+          team_id: string;
+          pipeline_stage: string;
+        }>(
+          `SELECT id, assigned_sales_id, team_id, pipeline_stage
+           FROM public.leads WHERE id = $1`,
+          [input.leadId]
+        );
+        const lead = leadResult.rows[0];
+        if (!lead) throw new Error('LEAD_NOT_FOUND');
+        assertResourceOwnership(actor, lead.assigned_sales_id, lead.team_id);
 
-    const { data: lead, error: leadErr } = await supabase
-      .from('leads')
-      .select('id, assigned_sales_id, team_id, pipeline_stage')
-      .eq('id', input.leadId)
-      .single();
+        const visitResult = await db.query<Record<string, unknown> & { id: string; lead_id: string }>(
+          `INSERT INTO public.site_visits
+             (lead_id, sales_id, project_id, unit_id, scheduled_at, preparation_notes, status)
+           VALUES ($1, $2, $3, $4, $5, $6, 'SCHEDULED')
+           RETURNING *`,
+          [
+            lead.id,
+            lead.assigned_sales_id,
+            input.projectId,
+            input.unitId ?? null,
+            input.scheduledAt,
+            input.preparationNotes ?? null,
+          ]
+        );
+        const createdVisit = visitResult.rows[0];
+        if (!createdVisit) throw new Error('SITE_VISIT_CREATION_FAILED');
 
-    if (leadErr || !lead) {
-      throw translateDatabaseOrRpcError(leadErr);
-    }
-
-    assertResourceOwnership(actor, lead.assigned_sales_id, lead.team_id);
-
-    const { data: visit, error: visitErr } = await supabase
-      .from('site_visits')
-      .insert({
-        lead_id: lead.id,
-        sales_id: lead.assigned_sales_id,
-        project_id: input.projectId,
-        unit_id: input.unitId ?? null,
-        scheduled_at: input.scheduledAt,
-        preparation_notes: input.preparationNotes ?? null,
-        status: 'SCHEDULED',
-      })
-      .select('*')
-      .single();
-
-    if (visitErr || !visit) {
-      throw translateDatabaseOrRpcError(visitErr);
-    }
-
-    // Majukan Pipeline ke SITE_VISIT jika sebelumnya masih di NEW/CONTACTED/QUALIFIED
-    if (['NEW', 'CONTACTED', 'QUALIFIED'].includes(lead.pipeline_stage)) {
-      const { error: updErr } = await supabase
-        .from('leads')
-        .update({ pipeline_stage: 'SITE_VISIT' })
-        .eq('id', lead.id);
-
-      if (updErr) {
-        throw translateDatabaseOrRpcError(updErr);
-      }
-
-      const { error: histErr } = await supabase.from('lead_pipeline_histories').insert({
-        lead_id: lead.id,
-        from_stage: lead.pipeline_stage,
-        to_stage: 'SITE_VISIT',
-        notes: 'Penjadwalan survei lokasi perumahan (Site Visit).',
-        changed_by: actor.userId,
+        if (['NEW', 'CONTACTED', 'QUALIFIED'].includes(lead.pipeline_stage)) {
+          await db.query(
+            `UPDATE public.leads
+             SET pipeline_stage = 'SITE_VISIT', updated_at = CURRENT_TIMESTAMP
+             WHERE id = $1`,
+            [lead.id]
+          );
+          await db.query(
+            `INSERT INTO public.lead_pipeline_histories
+               (lead_id, from_stage, to_stage, notes, changed_by)
+             VALUES ($1, $2, 'SITE_VISIT', $3, $4)`,
+            [lead.id, lead.pipeline_stage, 'Penjadwalan survei lokasi perumahan (Site Visit).', actor.userId]
+          );
+        }
+        return createdVisit;
       });
-
-      if (histErr) {
-        throw translateDatabaseOrRpcError(histErr);
-      }
+    } catch (error) {
+      throw translateDatabaseOrRpcError(error);
     }
 
-    // Hitung ulang skor indikator ke-4 (+20 poin saat Site Visit SCHEDULED)
     const scoring = await ProspectScoringUseCase.recalculateAndPersistForLead(
-      lead.id,
+      visit.lead_id,
       'SITE_VISIT_UPDATE'
     );
-
     return { visit, scoring };
   },
 
@@ -84,52 +189,55 @@ export const SiteVisitsService = {
     actor: AuthenticatedUserContext,
     input: z.infer<typeof completeSiteVisitSchema>
   ) {
-    const supabase = await createSupabaseServerClient();
+    let visit: Record<string, unknown> & { lead_id: string };
+    try {
+      visit = await withDatabaseUser(getDbPool(), actor.userId, async (db) => {
+        const existingResult = await db.query<{
+          id: string;
+          lead_id: string;
+          sales_id: string;
+          team_id: string;
+          status: string;
+        }>(
+          `SELECT sv.id, sv.lead_id, sv.sales_id, l.team_id, sv.status
+           FROM public.site_visits AS sv
+           INNER JOIN public.leads AS l ON l.id = sv.lead_id
+           WHERE sv.id = $1`,
+          [input.siteVisitId]
+        );
+        const existing = existingResult.rows[0];
+        if (!existing) throw new Error('SITE_VISIT_NOT_FOUND');
+        assertResourceOwnership(actor, existing.sales_id, existing.team_id);
+        if (existing.status !== 'SCHEDULED' && existing.status !== 'RESCHEDULED') {
+          throw new AppError({
+            message: `Jadwal Site Visit berstatus [${existing.status}] dan tidak dapat diselesaikan ulang.`,
+            category: 'CONFLICT_ERROR',
+            code: 'SITE_VISIT_ALREADY_FINALIZED',
+            statusCode: 409,
+          });
+        }
 
-    const { data: existing, error: fetchErr } = await supabase
-      .from('site_visits')
-      .select('id, lead_id, sales_id, status, leads!inner(team_id)')
-      .eq('id', input.siteVisitId)
-      .single();
-
-    if (fetchErr || !existing) {
-      throw translateDatabaseOrRpcError(fetchErr);
-    }
-
-    const leadRel = Array.isArray(existing.leads) ? existing.leads[0] : existing.leads;
-    assertResourceOwnership(actor, existing.sales_id, leadRel?.team_id ?? null);
-
-    if (existing.status !== 'SCHEDULED' && existing.status !== 'RESCHEDULED') {
-      throw new AppError({
-        message: `Jadwal Site Visit berstatus [${existing.status}] dan tidak dapat diselesaikan ulang.`,
-        category: 'CONFLICT_ERROR',
-        code: 'SITE_VISIT_ALREADY_FINALIZED',
-        statusCode: 409,
+        const updatedResult = await db.query<Record<string, unknown> & { lead_id: string }>(
+          `UPDATE public.site_visits
+           SET status = 'COMPLETED', customer_interest_outcome = $2,
+               evaluation_notes = $3, completed_at = CURRENT_TIMESTAMP,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = $1 AND status IN ('SCHEDULED', 'RESCHEDULED')
+           RETURNING *`,
+          [input.siteVisitId, input.customerInterestOutcome, input.evaluationNotes]
+        );
+        const updated = updatedResult.rows[0];
+        if (!updated) throw new Error('SITE_VISIT_UPDATE_FAILED');
+        return updated;
       });
-    }
-
-    const { data: visit, error: updateErr } = await supabase
-      .from('site_visits')
-      .update({
-        status: 'COMPLETED',
-        customer_interest_outcome: input.customerInterestOutcome,
-        evaluation_notes: input.evaluationNotes,
-        completed_at: new Date().toISOString(),
-      })
-      .eq('id', input.siteVisitId)
-      .in('status', ['SCHEDULED', 'RESCHEDULED'])
-      .select('*')
-      .single();
-
-    if (updateErr || !visit) {
-      throw translateDatabaseOrRpcError(updateErr);
+    } catch (error) {
+      throw translateDatabaseOrRpcError(error);
     }
 
     const scoring = await ProspectScoringUseCase.recalculateAndPersistForLead(
       visit.lead_id,
       'SITE_VISIT_UPDATE'
     );
-
     return { visit, scoring };
   },
 };

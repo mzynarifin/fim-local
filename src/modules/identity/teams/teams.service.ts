@@ -3,33 +3,101 @@
 // Dependency: Mengimpor L0 & L1 (profiles)
 
 import 'server-only';
-import { createSupabaseServerClient } from '@/lib/supabase/server';
+import { getDbPool } from '@/lib/db/pool';
+import { withDatabaseUser } from '@/lib/db/transaction';
 import { AppError, translateDatabaseOrRpcError } from '@/lib/errors/app-error';
 import { AuditSink } from '@/modules/shared/audit/audit.sink';
-import type { AuthenticatedUserContext } from '@/types/database.types';
+import type {
+  AuthenticatedUserContext,
+  SystemRole,
+  TeamMemberRole,
+} from '@/types/database.types';
 import type { z } from 'zod';
 import type { assignTeamMemberSchema, createOrUpdateTeamSchema } from './teams.schemas';
+export { mapActiveTeamMemberships } from './teams.read-model';
+
+export interface TeamsManagementData {
+  teams: Array<{
+    id: string;
+    code: string;
+    name: string;
+    description: string | null;
+    is_active: boolean;
+    created_at: string;
+  }>;
+  memberships: Array<{
+    id: string;
+    team_id: string;
+    profile_id: string;
+    membership_role: TeamMemberRole;
+    is_active: boolean;
+    joined_at: string;
+    left_at: string | null;
+    notes: string | null;
+    created_at: string;
+  }>;
+  profiles: Array<{
+    id: string;
+    full_name: string;
+    email: string;
+    phone: string;
+    system_role: SystemRole;
+    is_active: boolean;
+  }>;
+}
 
 export const TeamsService = {
+  async getManagementData(actor: AuthenticatedUserContext): Promise<TeamsManagementData> {
+    return withDatabaseUser(getDbPool(), actor.userId, async (db) => {
+      try {
+        const [teams, memberships, profiles] = await Promise.all([
+          db.query<TeamsManagementData['teams'][number]>(
+            `SELECT id, code, name, description, is_active, created_at
+             FROM public.teams
+             ORDER BY code ASC`
+          ),
+          db.query<TeamsManagementData['memberships'][number]>(
+            `SELECT id, team_id, profile_id, membership_role, is_active,
+                    joined_at, left_at, notes, created_at
+             FROM public.team_memberships
+             ORDER BY joined_at DESC`
+          ),
+          db.query<TeamsManagementData['profiles'][number]>(
+            `SELECT id, full_name, email, phone, system_role, is_active
+             FROM public.profiles
+             ORDER BY full_name ASC`
+          ),
+        ]);
+
+        return {
+          teams: teams.rows,
+          memberships: memberships.rows,
+          profiles: profiles.rows,
+        };
+      } catch (error) {
+        throw translateDatabaseOrRpcError(error);
+      }
+    });
+  },
+
   async createTeam(
     actor: AuthenticatedUserContext,
     input: z.infer<typeof createOrUpdateTeamSchema>
   ) {
-    const supabase = await createSupabaseServerClient();
-
-    const { data, error } = await supabase
-      .from('teams')
-      .insert({
-        code: input.code,
-        name: input.name,
-        description: input.description ?? null,
-        is_active: input.isActive,
-        created_by: actor.userId,
-      })
-      .select('*')
-      .single();
-
-    if (error || !data) {
+    let data: Record<string, unknown> & { id: string; name: string };
+    try {
+      data = await withDatabaseUser(getDbPool(), actor.userId, async (db) => {
+        const result = await db.query<Record<string, unknown> & { id: string; name: string }>(
+          `INSERT INTO public.teams (code, name, description, is_active, created_by)
+           VALUES ($1, $2, $3, $4, $5)
+           RETURNING *`,
+          [input.code, input.name, input.description ?? null, input.isActive, actor.userId]
+        );
+        const row = result.rows[0];
+        if (!row) throw new Error('INSERT_RETURNED_NO_ROW');
+        return row;
+      });
+    } catch (error) {
       throw translateDatabaseOrRpcError(error);
     }
 
@@ -54,130 +122,91 @@ export const TeamsService = {
     actor: AuthenticatedUserContext,
     input: z.infer<typeof assignTeamMemberSchema>
   ) {
-    const supabase = await createSupabaseServerClient();
+    let membership: Record<string, unknown> & { id: string };
+    try {
+      membership = await withDatabaseUser(getDbPool(), actor.userId, async (db) => {
+        const teamResult = await db.query<{ id: string; name: string; is_active: boolean }>(
+          `SELECT id, name, is_active FROM public.teams WHERE id = $1`,
+          [input.teamId]
+        );
+        const team = teamResult.rows[0];
+        if (!team || !team.is_active) {
+          throw new AppError({
+            message: 'Tim penjualan tujuan tidak ditemukan atau berstatus nonaktif.',
+            category: 'BUSINESS_RULE_ERROR',
+            code: 'INVALID_TARGET_TEAM',
+            statusCode: 422,
+          });
+        }
 
-    // 1. Validasi bahwa Tim tujuan ada dan berstatus aktif (File 03 v1.1: get_current_user_active_team_id memeriksa teams.is_active)
-    const { data: team, error: teamErr } = await supabase
-      .from('teams')
-      .select('id, name, is_active')
-      .eq('id', input.teamId)
-      .single();
+        const profileResult = await db.query<{
+          id: string;
+          full_name: string;
+          system_role: string;
+          is_active: boolean;
+        }>(
+          `SELECT id, full_name, system_role, is_active
+           FROM public.profiles
+           WHERE id = $1`,
+          [input.profileId]
+        );
+        const profile = profileResult.rows[0];
+        if (!profile || !profile.is_active) {
+          throw new AppError({
+            message: 'Staf tidak ditemukan atau berstatus tidak aktif.',
+            category: 'BUSINESS_RULE_ERROR',
+            code: 'INVALID_STAFF_PROFILE',
+            statusCode: 422,
+          });
+        }
 
-    if (teamErr || !team || !team.is_active) {
-      throw new AppError({
-        message: 'Tim penjualan tujuan tidak ditemukan atau berstatus nonaktif.',
-        category: 'BUSINESS_RULE_ERROR',
-        code: 'INVALID_TARGET_TEAM',
-        statusCode: 422,
+        if (
+          (input.membershipRole === 'TEAM_SUPERVISOR' && profile.system_role !== 'SUPERVISOR') ||
+          (input.membershipRole === 'TEAM_SALES' && profile.system_role !== 'SALES')
+        ) {
+          throw new AppError({
+            message: `Staf dengan role sistem [${profile.system_role}] tidak dapat ditugaskan sebagai [${input.membershipRole}].`,
+            category: 'BUSINESS_RULE_ERROR',
+            code: 'ROLE_MEMBERSHIP_MISMATCH',
+            statusCode: 422,
+          });
+        }
+
+        if (input.membershipRole === 'TEAM_SUPERVISOR') {
+          await db.query(
+            `UPDATE public.team_memberships
+             SET is_active = false,
+                 left_at = CURRENT_TIMESTAMP,
+                 notes = $2
+             WHERE team_id = $1
+               AND membership_role = 'TEAM_SUPERVISOR'
+               AND is_active = true`,
+            [input.teamId, `Digantikan oleh Supervisor baru (${profile.full_name}): ${input.notes}`]
+          );
+        }
+
+        await db.query(
+          `UPDATE public.team_memberships
+           SET is_active = false,
+               left_at = CURRENT_TIMESTAMP,
+               notes = $2
+           WHERE profile_id = $1 AND is_active = true`,
+          [input.profileId, `Dipindahkan ke tim ${team.name}: ${input.notes}`]
+        );
+
+        const result = await db.query<Record<string, unknown> & { id: string }>(
+          `INSERT INTO public.team_memberships
+             (team_id, profile_id, membership_role, is_active, assigned_by, notes)
+           VALUES ($1, $2, $3, true, $4, $5)
+           RETURNING *`,
+          [input.teamId, input.profileId, input.membershipRole, actor.userId, input.notes]
+        );
+        const row = result.rows[0];
+        if (!row) throw new Error('INSERT_RETURNED_NO_ROW');
+        return row;
       });
-    }
-
-    // 2. Validasi profil staf target (L1)
-    const { data: profile, error: profErr } = await supabase
-      .from('profiles')
-      .select('id, full_name, system_role, is_active')
-      .eq('id', input.profileId)
-      .single();
-
-    if (profErr || !profile || !profile.is_active) {
-      throw new AppError({
-        message: 'Staf tidak ditemukan atau berstatus tidak aktif.',
-        category: 'BUSINESS_RULE_ERROR',
-        code: 'INVALID_STAFF_PROFILE',
-        statusCode: 422,
-      });
-    }
-
-    if (
-      (input.membershipRole === 'TEAM_SUPERVISOR' && profile.system_role !== 'SUPERVISOR') ||
-      (input.membershipRole === 'TEAM_SALES' && profile.system_role !== 'SALES')
-    ) {
-      throw new AppError({
-        message: `Staf dengan role sistem [${profile.system_role}] tidak dapat ditugaskan sebagai [${input.membershipRole}].`,
-        category: 'BUSINESS_RULE_ERROR',
-        code: 'ROLE_MEMBERSHIP_MISMATCH',
-        statusCode: 422,
-      });
-    }
-
-    const nowIso = new Date().toISOString();
-    const closedSupervisorIds: string[] = [];
-    const closedMemberIds: string[] = [];
-
-    // 3. Jika menunjuk TEAM_SUPERVISOR baru, tutup masa jabatan Supervisor aktif sebelumnya di tim tersebut
-    if (input.membershipRole === 'TEAM_SUPERVISOR') {
-      const { data: prevSups, error: closeSupErr } = await supabase
-        .from('team_memberships')
-        .update({
-          is_active: false,
-          left_at: nowIso,
-          notes: `Digantikan oleh Supervisor baru (${profile.full_name}): ${input.notes}`,
-        })
-        .eq('team_id', input.teamId)
-        .eq('membership_role', 'TEAM_SUPERVISOR')
-        .eq('is_active', true)
-        .select('id');
-
-      if (closeSupErr) {
-        throw translateDatabaseOrRpcError(closeSupErr);
-      }
-      for (const row of prevSups ?? []) {
-        closedSupervisorIds.push(row.id);
-      }
-    }
-
-    // 4. Jika staf masih aktif di tim lain, tutup keanggotaan tim lamanya (Menjaga CST-02 & Histori)
-    const { data: prevMemberships, error: closeMemErr } = await supabase
-      .from('team_memberships')
-      .update({
-        is_active: false,
-        left_at: nowIso,
-        notes: `Dipindahkan ke tim ${team.name}: ${input.notes}`,
-      })
-      .eq('profile_id', input.profileId)
-      .eq('is_active', true)
-      .select('id');
-
-    if (closeMemErr) {
-      // Compensating restore jika step 3 sudah menutup supervisor lama
-      if (closedSupervisorIds.length > 0) {
-        await supabase
-          .from('team_memberships')
-          .update({ is_active: true, left_at: null })
-          .in('id', closedSupervisorIds);
-      }
-      throw translateDatabaseOrRpcError(closeMemErr);
-    }
-
-    for (const row of prevMemberships ?? []) {
-      closedMemberIds.push(row.id);
-    }
-
-    // 5. Sisipkan baris keanggotaan aktif yang baru
-    const { data: membership, error: insertError } = await supabase
-      .from('team_memberships')
-      .insert({
-        team_id: input.teamId,
-        profile_id: input.profileId,
-        membership_role: input.membershipRole,
-        is_active: true,
-        joined_at: nowIso,
-        assigned_by: actor.userId,
-        notes: input.notes,
-      })
-      .select('*')
-      .single();
-
-    if (insertError || !membership) {
-      // Compensating restore agar staf tidak terlantar tanpa tim jika insert gagal
-      const restoreIds = Array.from(new Set([...closedSupervisorIds, ...closedMemberIds]));
-      if (restoreIds.length > 0) {
-        await supabase
-          .from('team_memberships')
-          .update({ is_active: true, left_at: null })
-          .in('id', restoreIds);
-      }
-      throw translateDatabaseOrRpcError(insertError);
+    } catch (error) {
+      throw translateDatabaseOrRpcError(error);
     }
 
     await AuditSink.record({

@@ -1,14 +1,18 @@
 // Lokasi: src/modules/identity/profiles/profiles.service.ts
-// Level Topologis: L1 (Service Layer untuk Modul B — User Management)
-// Dependency: Hanya mengimpor L0 (server.ts, admin.ts, app-error.ts, audit.sink.ts)
+// Service identity berbasis PostgreSQL lokal.
 
 import 'server-only';
-import { createSupabaseServerClient } from '@/lib/supabase/server';
-import { createSupabaseAdminClient } from '@/lib/supabase/admin';
+
+import { hashPassword } from '@/lib/auth/password';
+import { getDbAdminPool, getDbPool } from '@/lib/db/pool';
+import { withDatabaseUser, withSystemTransaction } from '@/lib/db/transaction';
 import { AppError, translateDatabaseOrRpcError } from '@/lib/errors/app-error';
-import { serverLogger } from '@/lib/logger/server-logger';
 import { AuditSink } from '@/modules/shared/audit/audit.sink';
-import type { AuthenticatedUserContext } from '@/types/database.types';
+import type {
+  AuthenticatedUserContext,
+  SystemRole,
+  TeamMemberRole,
+} from '@/types/database.types';
 import type { z } from 'zod';
 import type {
   createStaffUserSchema,
@@ -16,196 +20,182 @@ import type {
   updateStaffStatusOrRoleSchema,
 } from './profiles.schemas';
 
-export const ProfilesService = {
-  /**
-   * Mengambil direktori staf yang aman (v_staff_directory) untuk dropdown & referensi katalog.
-   */
-  async listStaffDirectory() {
-    const supabase = await createSupabaseServerClient();
-    const { data, error } = await supabase
-      .from('v_staff_directory')
-      .select('*')
-      .order('full_name', { ascending: true });
+export interface AdminUsersWorkspaceData {
+  profiles: Array<{
+    id: string;
+    full_name: string;
+    email: string;
+    phone: string;
+    system_role: SystemRole;
+    is_active: boolean;
+    created_at: string;
+  }>;
+  memberships: Array<{
+    profile_id: string;
+    team_id: string;
+    membership_role: TeamMemberRole;
+    is_active: boolean;
+  }>;
+  teams: Array<{ id: string; code: string; name: string }>;
+  activeLeadOwners: Array<{ assigned_sales_id: string }>;
+  activeBookingOwners: Array<{ current_sales_id: string }>;
+}
 
-    if (error) {
-      throw translateDatabaseOrRpcError(error);
-    }
-    return data ?? [];
+export const ProfilesService = {
+  async getOwnProfile(actor: AuthenticatedUserContext) {
+    return withDatabaseUser(getDbPool(), actor.userId, async (db) => {
+      const result = await db.query<{
+        id: string;
+        full_name: string;
+        email: string;
+        phone: string;
+        system_role: SystemRole;
+        is_active: boolean;
+        created_at: string;
+        updated_at: string;
+      }>(
+        `SELECT id, full_name, email, phone, system_role, is_active, created_at, updated_at
+         FROM public.profiles WHERE id = $1`,
+        [actor.userId]
+      );
+      return result.rows[0] ?? null;
+    });
   },
 
-  /**
-   * Membuat akun staf baru di auth.users dan public.profiles (Khusus ADMIN).
-   */
+  async getAdminWorkspace(actor: AuthenticatedUserContext): Promise<AdminUsersWorkspaceData> {
+    return withDatabaseUser(getDbPool(), actor.userId, async (db) => {
+      try {
+        const [profiles, memberships, teams, activeLeadOwners, activeBookingOwners] =
+          await Promise.all([
+            db.query<AdminUsersWorkspaceData['profiles'][number]>(
+              `SELECT id, full_name, email, phone, system_role, is_active, created_at
+               FROM public.profiles
+               ORDER BY created_at ASC`
+            ),
+            db.query<AdminUsersWorkspaceData['memberships'][number]>(
+              `SELECT profile_id, team_id, membership_role, is_active
+               FROM public.team_memberships
+               WHERE is_active = true`
+            ),
+            db.query<AdminUsersWorkspaceData['teams'][number]>(
+              `SELECT id, code, name FROM public.teams`
+            ),
+            db.query<AdminUsersWorkspaceData['activeLeadOwners'][number]>(
+              `SELECT assigned_sales_id
+               FROM public.leads
+               WHERE pipeline_stage NOT IN ('CLOSED_WON', 'CLOSED_LOST')`
+            ),
+            db.query<AdminUsersWorkspaceData['activeBookingOwners'][number]>(
+              `SELECT current_sales_id
+               FROM public.bookings
+               WHERE status IN ('PENDING_FEE', 'ACTIVE')`
+            ),
+          ]);
+
+        return {
+          profiles: profiles.rows,
+          memberships: memberships.rows,
+          teams: teams.rows,
+          activeLeadOwners: activeLeadOwners.rows,
+          activeBookingOwners: activeBookingOwners.rows,
+        };
+      } catch (error) {
+        throw translateDatabaseOrRpcError(error);
+      }
+    });
+  },
+
+  async listStaffDirectory(actor: AuthenticatedUserContext) {
+    return withDatabaseUser(getDbPool(), actor.userId, async (db) => {
+      try {
+        const result = await db.query(
+          `SELECT * FROM public.v_staff_directory ORDER BY full_name ASC`
+        );
+        return result.rows;
+      } catch (error) {
+        throw translateDatabaseOrRpcError(error);
+      }
+    });
+  },
+
   async createStaffUser(
     actor: AuthenticatedUserContext,
     input: z.infer<typeof createStaffUserSchema>
   ) {
-    let supabaseAdmin: ReturnType<typeof createSupabaseAdminClient>;
+    const encryptedPassword = await hashPassword(input.initialPassword);
+    let profile: Record<string, unknown> & {
+      id: string;
+      full_name: string;
+      email: string;
+      system_role: SystemRole;
+      is_active: boolean;
+    };
 
     try {
-      supabaseAdmin = createSupabaseAdminClient();
-    } catch (error) {
-      serverLogger.error(
-        'Konfigurasi Supabase Admin tidak tersedia untuk pembuatan staf',
-        error,
-        {
-          module: 'ProfilesService',
-          action: 'createStaffUser',
-        }
-      );
-
-      throw new AppError({
-        message:
-          'Konfigurasi server untuk menambah staf belum lengkap. Pastikan SUPABASE_SERVICE_ROLE_KEY sudah diatur pada environment deployment.',
-        category: 'DATABASE_ERROR',
-        code: 'ADMIN_CLIENT_CONFIGURATION_FAILED',
-        statusCode: 500,
-      });
-    }
-
-    // 1. Daftarkan kredensial ke Supabase Auth
-    const { data: authData, error: authError } =
-      await supabaseAdmin.auth.admin.createUser({
-        email: input.email,
-        password: input.initialPassword,
-        email_confirm: true,
-      });
-
-    if (authError || !authData.user) {
-      const authErrorCode = authError?.code?.toLowerCase() ?? '';
-      const authErrorMessage = authError?.message?.toLowerCase() ?? '';
-      const isDuplicateEmail =
-        authErrorCode === 'email_exists' ||
-        authErrorMessage.includes('already registered') ||
-        authErrorMessage.includes('already exists');
-      const isInvalidCredential =
-        authErrorCode === 'email_address_invalid' ||
-        authErrorCode === 'weak_password' ||
-        authErrorMessage.includes('password') ||
-        authErrorMessage.includes('email');
-
-      throw new AppError({
-        message: isDuplicateEmail
-          ? 'Email kerja tersebut sudah terdaftar. Gunakan email lain atau periksa daftar staf.'
-          : isInvalidCredential
-            ? 'Email atau password awal tidak dapat digunakan. Periksa kembali data yang dimasukkan.'
-            : 'Kredensial akun staf gagal dibuat. Silakan coba lagi atau hubungi Administrator.',
-        category: isDuplicateEmail ? 'CONFLICT_ERROR' : 'VALIDATION_ERROR',
-        code: isDuplicateEmail
-          ? 'DUPLICATE_STAFF_EMAIL'
-          : 'AUTH_USER_CREATION_FAILED',
-        statusCode: isDuplicateEmail ? 409 : 400,
-      });
-    }
-
-    const newUserId = authData.user.id;
-
-    let profileCreated = false;
-
-    try {
-      // 2. Simpan baris profil ke tabel public.profiles
-      const { data: profile, error: profileError } = await supabaseAdmin
-        .from('profiles')
-        .insert({
-          id: newUserId,
-          full_name: input.fullName,
-          email: input.email,
-          phone: input.phone,
-          system_role: input.systemRole,
-          is_active: true,
-        })
-        .select('*')
-        .single();
-
-      if (profileError || !profile) {
-        throw translateDatabaseOrRpcError(
-          profileError ?? { message: 'Profil staf gagal dibuat.' }
+      profile = await withSystemTransaction(getDbAdminPool(), async (db) => {
+        const authResult = await db.query<{ id: string }>(
+          `INSERT INTO auth.users (email, encrypted_password, is_active)
+           VALUES ($1, $2, true)
+           RETURNING id`,
+          [input.email, encryptedPassword]
         );
-      }
+        const authUser = authResult.rows[0];
+        if (!authUser) throw new Error('AUTH_USER_CREATION_FAILED');
 
-      profileCreated = true;
-
-      // 3. Catat ke Audit Log
-      await AuditSink.record({
-        actorUserId: actor.userId,
-        actorRole: actor.systemRole,
-        actionType: 'STAFF_USER_CREATED',
-        entityTable: 'profiles',
-        entityId: newUserId,
-        oldValues: null,
-        newValues: {
-          full_name: profile.full_name,
-          email: profile.email,
-          system_role: profile.system_role,
-          is_active: profile.is_active,
-        },
-        reason: 'Pembuatan akun staf internal baru oleh Admin.',
-      });
-
-      return profile;
-    } catch (error) {
-      // Compensating rollback menjaga Auth, profiles, dan audit tetap konsisten
-      // jika salah satu langkah setelah pembuatan kredensial gagal.
-      if (profileCreated) {
-        const { error: profileRollbackError } = await supabaseAdmin
-          .from('profiles')
-          .delete()
-          .eq('id', newUserId);
-
-        if (profileRollbackError) {
-          serverLogger.error(
-            'Gagal membersihkan profil staf setelah pembuatan akun gagal',
-            profileRollbackError,
-            {
-              module: 'ProfilesService',
-              action: 'createStaffUser',
-              entityId: newUserId,
-            }
-          );
-        }
-      }
-
-      const { error: authRollbackError } =
-        await supabaseAdmin.auth.admin.deleteUser(newUserId);
-
-      if (authRollbackError) {
-        serverLogger.error(
-          'Gagal membersihkan kredensial Auth setelah pembuatan staf gagal',
-          authRollbackError,
-          {
-            module: 'ProfilesService',
-            action: 'createStaffUser',
-            entityId: newUserId,
+        const profileResult = await db.query<
+          Record<string, unknown> & {
+            id: string;
+            full_name: string;
+            email: string;
+            system_role: SystemRole;
+            is_active: boolean;
           }
+        >(
+          `INSERT INTO public.profiles
+             (id, full_name, email, phone, system_role, is_active)
+           VALUES ($1, $2, $3, $4, $5, true)
+           RETURNING *`,
+          [authUser.id, input.fullName, input.email, input.phone, input.systemRole]
         );
+        const createdProfile = profileResult.rows[0];
+        if (!createdProfile) throw new Error('PROFILE_CREATION_FAILED');
+        return createdProfile;
+      });
+    } catch (error) {
+      const pgCode = (error as { code?: string }).code;
+      if (pgCode === '23505') {
+        throw new AppError({
+          message: 'Email kerja tersebut sudah terdaftar. Gunakan email lain atau periksa daftar staf.',
+          category: 'CONFLICT_ERROR',
+          code: 'DUPLICATE_STAFF_EMAIL',
+          statusCode: 409,
+        });
       }
-
-      throw error;
+      throw translateDatabaseOrRpcError(error);
     }
+
+    await AuditSink.record({
+      actorUserId: actor.userId,
+      actorRole: actor.systemRole,
+      actionType: 'STAFF_USER_CREATED',
+      entityTable: 'profiles',
+      entityId: profile.id,
+      newValues: {
+        full_name: profile.full_name,
+        email: profile.email,
+        system_role: profile.system_role,
+        is_active: profile.is_active,
+      },
+      reason: 'Pembuatan akun staf internal baru oleh Admin.',
+    });
+
+    return profile;
   },
 
-  /**
-   * Memperbarui status keaktifan atau role staf oleh Admin.
-   * Menolak penonaktifan (is_active = false) jika staf masih memegang Lead aktif atau Booking berjalan,
-   * serta menyinkronkan status ban ke Supabase Auth agar sesi lama langsung dicabut (File 03 v1.1).
-   */
   async updateStaffStatusOrRole(
     actor: AuthenticatedUserContext,
     input: z.infer<typeof updateStaffStatusOrRoleSchema>
   ) {
-    const supabase = await createSupabaseServerClient();
-    const supabaseAdmin = createSupabaseAdminClient();
-
-    const { data: existing, error: fetchError } = await supabase
-      .from('profiles')
-      .select('*')
-      .eq('id', input.profileId)
-      .single();
-
-    if (fetchError || !existing) {
-      throw translateDatabaseOrRpcError(fetchError);
-    }
-
     if (input.profileId === actor.userId && input.isActive === false) {
       throw new AppError({
         message: 'Anda tidak dapat menonaktifkan akun Admin Anda sendiri yang sedang digunakan.',
@@ -215,107 +205,124 @@ export const ProfilesService = {
       });
     }
 
-    if (
-      input.profileId === actor.userId &&
-      input.systemRole &&
-      input.systemRole !== existing.system_role
-    ) {
-      throw new AppError({
-        message: 'Anda tidak dapat mengubah role akun Admin Anda sendiri yang sedang aktif.',
-        category: 'BUSINESS_RULE_ERROR',
-        code: 'SELF_ROLE_CHANGE_BLOCKED',
-        statusCode: 422,
-      });
-    }
+    let updated: Record<string, unknown> & {
+      id: string;
+      full_name: string;
+      system_role: SystemRole;
+      is_active: boolean;
+    };
 
-    // Kondisi Khusus Modul B: Jika akan dinonaktifkan, pastikan tidak memegang Lead aktif maupun Booking berjalan
-    if (input.isActive === false && existing.is_active === true) {
-      const { count: activeLeadsCount, error: leadCountErr } = await supabase
-        .from('leads')
-        .select('id', { count: 'exact', head: true })
-        .eq('assigned_sales_id', input.profileId)
-        .not('pipeline_stage', 'in', '("CLOSED_WON","CLOSED_LOST")');
-
-      if (leadCountErr) {
-        throw translateDatabaseOrRpcError(leadCountErr);
-      }
-
-      if ((activeLeadsCount ?? 0) > 0) {
-        throw new AppError({
-          message: `Staf ini masih memegang ${activeLeadsCount} Lead aktif. Pindahkan (reassign) seluruh Lead aktifnya terlebih dahulu sebelum menonaktifkan akun.`,
-          category: 'BUSINESS_RULE_ERROR',
-          code: 'ACTIVE_LEADS_MUST_BE_REASSIGNED_FIRST',
-          statusCode: 422,
-        });
-      }
-
-      const { count: activeBookingsCount, error: bookingCountErr } = await supabase
-        .from('bookings')
-        .select('id', { count: 'exact', head: true })
-        .eq('current_sales_id', input.profileId)
-        .in('status', ['PENDING_FEE', 'ACTIVE']);
-
-      if (bookingCountErr) {
-        throw translateDatabaseOrRpcError(bookingCountErr);
-      }
-
-      if ((activeBookingsCount ?? 0) > 0) {
-        throw new AppError({
-          message: `Staf ini masih menangani ${activeBookingsCount} transaksi Booking aktif. Alihkan kepemilikan Lead/Booking terkait terlebih dahulu sebelum menonaktifkan akun.`,
-          category: 'BUSINESS_RULE_ERROR',
-          code: 'ACTIVE_BOOKINGS_MUST_BE_REASSIGNED_FIRST',
-          statusCode: 422,
-        });
-      }
-    }
-
-    const nextIsActive = input.isActive ?? existing.is_active;
-
-    const { data: updated, error: updateError } = await supabase
-      .from('profiles')
-      .update({
-        full_name: input.fullName ?? existing.full_name,
-        phone: input.phone ?? existing.phone,
-        system_role: input.systemRole ?? existing.system_role,
-        is_active: nextIsActive,
-      })
-      .eq('id', input.profileId)
-      .select('*')
-      .single();
-
-    if (updateError || !updated) {
-      throw translateDatabaseOrRpcError(updateError);
-    }
-
-    // Sinkronisasi status Ban di Supabase Auth (File 03 v1.1 Bag. 5 & Bag. 9)
-    if (nextIsActive !== existing.is_active) {
-      const { error: authBanErr } = await supabaseAdmin.auth.admin.updateUserById(
-        input.profileId,
-        {
-          ban_duration: nextIsActive ? 'none' : '876000h', // ~100 tahun jika nonaktif
+    try {
+      updated = await withDatabaseUser(getDbAdminPool(), actor.userId, async (db) => {
+        const existingResult = await db.query<{
+          id: string;
+          full_name: string;
+          email: string;
+          phone: string;
+          system_role: SystemRole;
+          is_active: boolean;
+        }>(
+          `SELECT id, full_name, email, phone, system_role, is_active
+           FROM public.profiles WHERE id = $1`,
+          [input.profileId]
+        );
+        const existing = existingResult.rows[0];
+        if (!existing) {
+          throw new AppError({
+            message: 'Profil staf tidak ditemukan.',
+            category: 'NOT_FOUND_ERROR',
+            code: 'STAFF_PROFILE_NOT_FOUND',
+            statusCode: 404,
+          });
         }
-      );
 
-      if (authBanErr) {
-        // Compensating restore agar status profiles dan auth.users tetap sinkron
-        await supabase
-          .from('profiles')
-          .update({ is_active: existing.is_active })
-          .eq('id', input.profileId);
+        if (
+          input.profileId === actor.userId &&
+          input.systemRole &&
+          input.systemRole !== existing.system_role
+        ) {
+          throw new AppError({
+            message: 'Anda tidak dapat mengubah role akun Admin Anda sendiri yang sedang aktif.',
+            category: 'BUSINESS_RULE_ERROR',
+            code: 'SELF_ROLE_CHANGE_BLOCKED',
+            statusCode: 422,
+          });
+        }
 
-        serverLogger.error('Failed to sync Supabase Auth ban state with profile status', authBanErr, {
-          module: 'ProfilesService',
-          action: 'updateStaffStatusOrRole',
-          entityId: input.profileId,
-        });
+        if (input.isActive === false && existing.is_active === true) {
+          const activeLeads = await db.query<{ count: string }>(
+            `SELECT count(*)::text AS count
+             FROM public.leads
+             WHERE assigned_sales_id = $1
+               AND pipeline_stage NOT IN ('CLOSED_WON', 'CLOSED_LOST')`,
+            [input.profileId]
+          );
+          if (Number(activeLeads.rows[0]?.count ?? 0) > 0) {
+            throw new AppError({
+              message: `Staf ini masih memegang ${activeLeads.rows[0]?.count} Lead aktif. Pindahkan (reassign) seluruh Lead aktifnya terlebih dahulu sebelum menonaktifkan akun.`,
+              category: 'BUSINESS_RULE_ERROR',
+              code: 'ACTIVE_LEADS_MUST_BE_REASSIGNED_FIRST',
+              statusCode: 422,
+            });
+          }
 
-        throw new AppError({
-          message: 'Gagal menyinkronkan status penguncian sesi pada layanan autentikasi.',
-          category: 'DATABASE_ERROR',
-          code: 'AUTH_BAN_SYNC_FAILED',
-          statusCode: 500,
-        });
-      }
+          const activeBookings = await db.query<{ count: string }>(
+            `SELECT count(*)::text AS count
+             FROM public.bookings
+             WHERE current_sales_id = $1
+               AND status IN ('PENDING_FEE', 'ACTIVE')`,
+            [input.profileId]
+          );
+          if (Number(activeBookings.rows[0]?.count ?? 0) > 0) {
+            throw new AppError({
+              message: `Staf ini masih menangani ${activeBookings.rows[0]?.count} transaksi Booking aktif. Alihkan kepemilikan Lead/Booking terkait terlebih dahulu sebelum menonaktifkan akun.`,
+              category: 'BUSINESS_RULE_ERROR',
+              code: 'ACTIVE_BOOKINGS_MUST_BE_REASSIGNED_FIRST',
+              statusCode: 422,
+            });
+          }
+        }
+
+        const nextIsActive = input.isActive ?? existing.is_active;
+        const profileResult = await db.query<
+          Record<string, unknown> & {
+            id: string;
+            full_name: string;
+            system_role: SystemRole;
+            is_active: boolean;
+          }
+        >(
+          `UPDATE public.profiles
+           SET full_name = $2,
+               phone = $3,
+               system_role = $4,
+               is_active = $5,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = $1
+           RETURNING *`,
+          [
+            input.profileId,
+            input.fullName ?? existing.full_name,
+            input.phone ?? existing.phone,
+            input.systemRole ?? existing.system_role,
+            nextIsActive,
+          ]
+        );
+        const nextProfile = profileResult.rows[0];
+        if (!nextProfile) throw new Error('PROFILE_UPDATE_FAILED');
+
+        await db.query(
+          `UPDATE auth.users
+           SET is_active = $2,
+               banned_until = CASE WHEN $2 THEN NULL ELSE CURRENT_TIMESTAMP + interval '100 years' END,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = $1`,
+          [input.profileId, nextIsActive]
+        );
+        return nextProfile;
+      });
+    } catch (error) {
+      throw translateDatabaseOrRpcError(error);
     }
 
     await AuditSink.record({
@@ -324,11 +331,6 @@ export const ProfilesService = {
       actionType: 'STAFF_PROFILE_UPDATED',
       entityTable: 'profiles',
       entityId: updated.id,
-      oldValues: {
-        full_name: existing.full_name,
-        system_role: existing.system_role,
-        is_active: existing.is_active,
-      },
       newValues: {
         full_name: updated.full_name,
         system_role: updated.system_role,
@@ -340,29 +342,25 @@ export const ProfilesService = {
     return updated;
   },
 
-  /**
-   * Memperbarui nama lengkap & nomor telepon milik pengguna sendiri (Whitelist field ketat).
-   */
   async updateOwnProfile(
     actor: AuthenticatedUserContext,
     input: z.infer<typeof updateOwnProfileSchema>
   ) {
-    const supabase = await createSupabaseServerClient();
-
-    const { data, error } = await supabase
-      .from('profiles')
-      .update({
-        full_name: input.fullName,
-        phone: input.phone,
-      })
-      .eq('id', actor.userId)
-      .select('id, full_name, email, phone, system_role, is_active')
-      .single();
-
-    if (error || !data) {
+    try {
+      return await withDatabaseUser(getDbPool(), actor.userId, async (db) => {
+        const result = await db.query(
+          `UPDATE public.profiles
+           SET full_name = $2, phone = $3, updated_at = CURRENT_TIMESTAMP
+           WHERE id = $1
+           RETURNING id, full_name, email, phone, system_role, is_active`,
+          [actor.userId, input.fullName, input.phone]
+        );
+        const profile = result.rows[0];
+        if (!profile) throw new Error('PROFILE_UPDATE_FAILED');
+        return profile;
+      });
+    } catch (error) {
       throw translateDatabaseOrRpcError(error);
     }
-
-    return data;
   },
 };

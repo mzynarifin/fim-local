@@ -5,7 +5,8 @@
 
 import { revalidatePath } from 'next/cache';
 import { z } from 'zod';
-import { createSupabaseServerClient } from '@/lib/supabase/server';
+import { getDbPool } from '@/lib/db/pool';
+import { withDatabaseUser } from '@/lib/db/transaction';
 import {
   executeSafeServerAction,
   translateDatabaseOrRpcError,
@@ -21,17 +22,18 @@ export async function markNotificationAsReadAction(notificationId: string) {
     async () => {
       const actor = await requireActionAuth(['ADMIN', 'SUPERVISOR', 'SALES']);
       const validId = notificationIdSchema.parse(notificationId);
-      const supabase = await createSupabaseServerClient();
-
-      const { error } = await supabase
-        .from('notifications')
-        .update({ is_read: true, read_at: new Date().toISOString() })
-        .eq('id', validId)
-        .eq('recipient_user_id', actor.userId);
-
-      if (error) {
-        throw translateDatabaseOrRpcError(error);
-      }
+      await withDatabaseUser(getDbPool(), actor.userId, async (db) => {
+        try {
+          await db.query(
+            `UPDATE public.notifications
+             SET is_read = true, read_at = CURRENT_TIMESTAMP
+             WHERE id = $1 AND recipient_user_id = $2`,
+            [validId, actor.userId]
+          );
+        } catch (error) {
+          throw translateDatabaseOrRpcError(error);
+        }
+      });
 
       revalidatePath('/notifications');
       return { message: 'Notifikasi ditandai sudah dibaca.' };
@@ -44,17 +46,18 @@ export async function markAllNotificationsAsReadAction() {
     { module: 'notifications', action: 'markAllNotificationsAsReadAction' },
     async () => {
       const actor = await requireActionAuth(['ADMIN', 'SUPERVISOR', 'SALES']);
-      const supabase = await createSupabaseServerClient();
-
-      const { error } = await supabase
-        .from('notifications')
-        .update({ is_read: true, read_at: new Date().toISOString() })
-        .eq('recipient_user_id', actor.userId)
-        .eq('is_read', false);
-
-      if (error) {
-        throw translateDatabaseOrRpcError(error);
-      }
+      await withDatabaseUser(getDbPool(), actor.userId, async (db) => {
+        try {
+          await db.query(
+            `UPDATE public.notifications
+             SET is_read = true, read_at = CURRENT_TIMESTAMP
+             WHERE recipient_user_id = $1 AND is_read = false`,
+            [actor.userId]
+          );
+        } catch (error) {
+          throw translateDatabaseOrRpcError(error);
+        }
+      });
 
       revalidatePath('/notifications');
       return { message: 'Seluruh notifikasi ditandai sudah dibaca.' };

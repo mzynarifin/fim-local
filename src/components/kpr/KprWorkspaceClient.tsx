@@ -3,7 +3,7 @@
 
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import Link from 'next/link';
 import {
   ArrowRight,
@@ -195,7 +195,7 @@ export function KprWorkspaceClient({ applications }: KprWorkspaceClientProps) {
           tone={stats.partialRetentionCount > 0 ? 'warning' : 'default'}
         />
         <KpiCard
-          label="Total Plafon Disetujui"
+          label="Total Plafon KPR Konsumen"
           value={formatRupiah(stats.totalApprovedPlafond)}
           subtext="Akumulasi SP3K APPROVED & COMPLETED"
           icon={<Wallet className="h-4 w-4" strokeWidth={1.75} />}

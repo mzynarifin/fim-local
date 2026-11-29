@@ -1,12 +1,11 @@
 // Lokasi: src/app/(protected)/reports/page.tsx
 // Server Component Halaman Laporan Eksekutif / Tim (/reports — ADMIN & SUPERVISOR only)
 
-import React from 'react';
 import { after } from 'next/server';
 import { requirePageAuth } from '@/modules/identity/auth/auth.guards';
-import { createSupabaseServerClient } from '@/lib/supabase/server';
-import { translateDatabaseOrRpcError } from '@/lib/errors/app-error';
 import { ExecutiveMetricsService } from '@/modules/analytics/metrics.service';
+import { ReportsService } from '@/modules/analytics/reports.service';
+import { FinanceService } from '@/modules/finance/finance.service';
 import { ReminderSweepOrchestrator } from '@/modules/notifications-engine/reminder-sweep.orchestrator';
 import {
   ReportsWorkspaceClient,
@@ -24,50 +23,14 @@ export default async function ReportsPage() {
     return ReminderSweepOrchestrator.triggerThrottledOnAccessSweepSafe();
   });
 
-  const supabase = await createSupabaseServerClient();
   const isAdmin = user.systemRole === 'ADMIN';
+  const [metrics, workspace, financeSummary] = await Promise.all([
+    ExecutiveMetricsService.getStandardizedMetrics(),
+    ReportsService.getWorkspaceData(user),
+    FinanceService.getDashboardSummary(user),
+  ]);
 
-  const [metrics, leadsRes, dealsRes, verifiedPaymentsRes, staffRes, auditLogsRes] =
-    await Promise.all([
-      ExecutiveMetricsService.getStandardizedMetrics(),
-      supabase
-        .from('leads')
-        .select('id, lead_source, lead_temperature, pipeline_stage, assigned_sales_id'),
-      supabase
-        .from('deals')
-        .select('id, current_sales_id, final_deal_value, sales_outcome_status'),
-      supabase
-        .from('payment_records')
-        .select('id, paid_amount, bookings!inner(current_sales_id)')
-        .eq('verification_status', 'VERIFIED'),
-      supabase
-        .from('v_staff_directory')
-        .select(
-          'profile_id, full_name, system_role, is_active, active_team_id, active_team_code, membership_role'
-        ),
-      // SUPERVISOR tidak pernah menerima query maupun payload audit_logs
-      isAdmin
-        ? supabase
-            .from('audit_logs')
-            .select(
-              'id, actor_user_id, actor_role, action_type, entity_table, entity_id, old_values, new_values, reason, created_at'
-            )
-            .order('created_at', { ascending: false })
-            .limit(100)
-        : Promise.resolve({ data: null, error: null }),
-    ]);
-
-  if (leadsRes.error) throw translateDatabaseOrRpcError(leadsRes.error);
-  if (dealsRes.error) throw translateDatabaseOrRpcError(dealsRes.error);
-  if (verifiedPaymentsRes.error)
-    throw translateDatabaseOrRpcError(verifiedPaymentsRes.error);
-  if (staffRes.error) throw translateDatabaseOrRpcError(staffRes.error);
-  if (auditLogsRes.error) throw translateDatabaseOrRpcError(auditLogsRes.error);
-
-  const leads = leadsRes.data ?? [];
-  const deals = dealsRes.data ?? [];
-  const verifiedPayments = verifiedPaymentsRes.data ?? [];
-  const staffDirectory = staffRes.data ?? [];
+  const { leads, deals, verifiedPayments, staffDirectory } = workspace;
 
   const staffNameMap = new Map(
     staffDirectory.map((s) => [s.profile_id, s.full_name])
@@ -120,10 +83,7 @@ export default async function ReportsPage() {
 
   const cashBySalesId = new Map<string, number>();
   for (const pay of verifiedPayments) {
-    const bookingRel = Array.isArray(pay.bookings)
-      ? pay.bookings[0]
-      : pay.bookings;
-    const salesId = bookingRel?.current_sales_id;
+    const salesId = pay.booking_current_sales_id;
     if (!salesId) continue;
     cashBySalesId.set(
       salesId,
@@ -168,7 +128,7 @@ export default async function ReportsPage() {
 
   // 3. Pemetaan Audit Logs (Hanya untuk ADMIN; SUPERVISOR selalu null)
   const auditLogs: AuditLogItemDto[] | null = isAdmin
-    ? (auditLogsRes.data ?? []).map((row) => ({
+    ? workspace.auditLogs.map((row) => ({
         id: row.id,
         actorUserId: row.actor_user_id,
         actorName: row.actor_user_id
@@ -200,6 +160,7 @@ export default async function ReportsPage() {
       userRole={user.systemRole}
       teamName={user.activeTeamName}
       metrics={metrics}
+      financeSummary={financeSummary}
       leadSourceRows={leadSourceRows}
       salesPerformanceRows={salesPerformanceRows}
       canViewAuditLogs={isAdmin}

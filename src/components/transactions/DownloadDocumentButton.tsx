@@ -3,7 +3,7 @@
 
 'use client';
 
-import React, { useState } from 'react';
+import { useState } from 'react';
 import { Download } from 'lucide-react';
 import { getDocumentSignedUrlAction } from '@/modules/transactions/transactions.actions';
 import { Button } from '@/components/ui/Button';

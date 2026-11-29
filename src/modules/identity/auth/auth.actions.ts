@@ -6,11 +6,10 @@
 import { redirect } from 'next/navigation';
 import { revalidatePath } from 'next/cache';
 import { getDemoLoginConfig } from '@/lib/env/server';
-import { createSupabaseServerClient } from '@/lib/supabase/server';
+import { createLocalAuthService } from '@/lib/auth/server';
 import {
   loginWithEmailPasswordActionWithDependencies,
   type LoginActionDependencies,
-  type LoginSupabaseClient,
 } from './auth.action-core';
 
 export interface AuthActionResult {
@@ -31,8 +30,7 @@ export async function loginWithEmailPasswordAction(
   formData: FormData
 ): Promise<AuthActionResult> {
   const dependencies: LoginActionDependencies = {
-    createSupabaseServerClient: async () =>
-      (await createSupabaseServerClient()) as unknown as LoginSupabaseClient,
+    createAuthService: async () => createLocalAuthService(),
     getDemoLoginConfig,
     revalidatePath,
     redirect,
@@ -45,8 +43,8 @@ export async function loginWithEmailPasswordAction(
  * Server Action untuk mengakhiri sesi pengguna (Logout) secara aman.
  */
 export async function logoutAction(): Promise<void> {
-  const supabase = await createSupabaseServerClient();
-  await supabase.auth.signOut();
+  const authService = await createLocalAuthService();
+  await authService.signOut();
   revalidatePath('/', 'layout');
   redirect('/login');
 }

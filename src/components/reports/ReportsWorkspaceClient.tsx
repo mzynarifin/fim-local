@@ -3,7 +3,7 @@
 
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   BarChart3,
   Building2,
@@ -17,6 +17,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import type { StandardizedExecutiveMetrics } from '@/modules/analytics/metrics.service';
+import type { FinanceDashboardSummary } from '@/modules/finance/finance.service';
 import type { LeadSource, SystemRole } from '@/types/database.types';
 import { formatDateTimeID, formatRupiah } from '@/lib/utils/format';
 import {
@@ -74,6 +75,7 @@ export interface ReportsWorkspaceClientProps {
   userRole: SystemRole;
   teamName: string | null;
   metrics: StandardizedExecutiveMetrics;
+  financeSummary: FinanceDashboardSummary;
   leadSourceRows: LeadSourceConversionRow[];
   salesPerformanceRows: SalesPerformanceRow[];
   canViewAuditLogs: boolean;
@@ -95,6 +97,7 @@ export function ReportsWorkspaceClient({
   userRole,
   teamName,
   metrics,
+  financeSummary,
   leadSourceRows,
   salesPerformanceRows,
   canViewAuditLogs,
@@ -221,31 +224,31 @@ export function ReportsWorkspaceClient({
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
             <KpiCard
               label="Penjualan Closing"
-              value={`${metrics.salesAndContracts.salesClosingsCount} Unit`}
-              subtext={`Nilai kontrak ${formatRupiah(
-                metrics.salesAndContracts.totalContractedSalesValue
+              value={`${financeSummary.closingCount} Unit`}
+              subtext={`Total Nilai Transaksi Properti ${formatRupiah(
+                financeSummary.totalTransactionValue
               )} · ${metrics.salesAndContracts.activeUnderContractCount} berkontrak aktif`}
               icon={<TrendingUp className="h-4 w-4" strokeWidth={1.75} />}
               tone="success"
             />
             <KpiCard
-              label="Arus Kas Bersih Terverifikasi"
-              value={formatRupiah(metrics.finance.netVerifiedCashInflow)}
-              subtext={`Gross ${formatRupiah(
-                metrics.finance.grossVerifiedCashInflow
+              label="Pembayaran Konsumen Bersih Terverifikasi"
+              value={formatRupiah(financeSummary.customerPayments.netVerifiedTotal)}
+              subtext={`Terverifikasi ${formatRupiah(
+                financeSummary.customerPayments.verifiedTotal
               )} − Refund ${formatRupiah(metrics.finance.totalRefundedOutflow)}`}
               icon={<Wallet className="h-4 w-4" strokeWidth={1.75} />}
               tone="default"
             />
             <KpiCard
-              label="Piutang Berjalan"
-              value={formatRupiah(metrics.finance.outstandingReceivablesTotal)}
-              subtext={`Jatuh tempo ${formatRupiah(
-                metrics.finance.overdueReceivablesAmount
+              label="Sisa Tagihan Pembayaran Konsumen"
+              value={formatRupiah(financeSummary.customerPayments.outstandingCustomerBills)}
+              subtext={`Terlambat ${formatRupiah(
+                financeSummary.customerPayments.overdueCustomerBills
               )} · ${metrics.finance.pendingVerificationCount} bukti antre`}
               icon={<FileText className="h-4 w-4" strokeWidth={1.75} />}
               tone={
-                metrics.finance.overdueReceivablesAmount > 0 ? 'warning' : 'default'
+                financeSummary.customerPayments.overdueCustomerBills > 0 ? 'warning' : 'default'
               }
             />
             <KpiCard
@@ -257,7 +260,62 @@ export function ReportsWorkspaceClient({
             />
           </div>
 
-          {/* Grid Rincian Kamus Metrik: Inventaris TC-01A + Leads | Keuangan & Pencairan KPR */}
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+            <Card>
+              <CardHeader>
+                <div>
+                  <CardTitle>Performa Penjualan</CardTitle>
+                  <CardDescription>Nilai transaksi properti sebagai indikator performa closing.</CardDescription>
+                </div>
+                <TrendingUp className="h-4 w-4 shrink-0 text-[#14532D]" strokeWidth={1.75} />
+              </CardHeader>
+              <CardContent className="space-y-3 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="text-[#64748B]">Jumlah Closing</span>
+                  <span className="font-semibold text-[#0F172A]">{financeSummary.closingCount} Unit</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-[#64748B]">Total Nilai Transaksi Properti</span>
+                  <span className="font-semibold text-[#14532D] tabular-nums">{formatRupiah(financeSummary.totalTransactionValue)}</span>
+                </div>
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <div>
+                  <CardTitle>Pendapatan Komisi</CardTitle>
+                  <CardDescription>Pendapatan perusahaan berasal dari komisi developer, bukan pembayaran konsumen.</CardDescription>
+                </div>
+                <Wallet className="h-4 w-4 shrink-0 text-[#14532D]" strokeWidth={1.75} />
+              </CardHeader>
+              <CardContent className="space-y-2 text-xs">
+                <div className="flex items-center justify-between"><span className="text-[#64748B]">Estimasi Komisi Developer</span><span className="font-semibold tabular-nums">{formatRupiah(financeSummary.estimatedDeveloperCommission)}</span></div>
+                <div className="flex items-center justify-between"><span className="text-[#64748B]">Komisi Diterima dari Developer</span><span className="font-semibold text-[#047857] tabular-nums">{formatRupiah(financeSummary.commissionReceived)}</span></div>
+                <div className="flex items-center justify-between"><span className="text-[#64748B]">Komisi Belum Diterima</span><span className="font-semibold text-[#B45309] tabular-nums">{formatRupiah(financeSummary.commissionPending)}</span></div>
+                <div className="border-t border-[#F1F5F9] pt-2 text-[11px] text-[#64748B]">Alokasi: Sales {formatRupiah(financeSummary.salesAllocation)} · Supervisor {formatRupiah(financeSummary.supervisorAllocation)} · Perusahaan {formatRupiah(financeSummary.companyAllocation)}</div>
+              </CardContent>
+            </Card>
+
+            {isAdmin && financeSummary.salaryEstimate && (
+              <Card>
+                <CardHeader>
+                  <div>
+                    <CardTitle>Biaya Operasional</CardTitle>
+                    <CardDescription>Estimasi beban gaji pokok bulanan staf aktif.</CardDescription>
+                  </div>
+                  <FileText className="h-4 w-4 shrink-0 text-[#14532D]" strokeWidth={1.75} />
+                </CardHeader>
+                <CardContent className="space-y-2 text-xs">
+                  <div className="flex items-center justify-between"><span className="text-[#64748B]">Estimasi Gaji Pokok Sales</span><span className="font-semibold tabular-nums">{formatRupiah(financeSummary.salaryEstimate.salesSalaryEstimate)}</span></div>
+                  <div className="flex items-center justify-between"><span className="text-[#64748B]">Estimasi Gaji Pokok Supervisor</span><span className="font-semibold tabular-nums">{formatRupiah(financeSummary.salaryEstimate.supervisorSalaryEstimate)}</span></div>
+                  <div className="flex items-center justify-between border-t border-[#F1F5F9] pt-2"><span className="font-semibold text-[#0F172A]">Estimasi Beban Gaji Bulanan</span><span className="font-bold text-[#14532D] tabular-nums">{formatRupiah(financeSummary.salaryEstimate.totalSalaryEstimate)}</span></div>
+                </CardContent>
+              </Card>
+            )}
+          </div>
+
+          {/* Grid Inventaris/Leads | Pembayaran Konsumen & Monitoring KPR */}
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
             <Card>
               <CardHeader>
@@ -336,9 +394,9 @@ export function ReportsWorkspaceClient({
             <Card>
               <CardHeader>
                 <div>
-                  <CardTitle>Realisasi Keuangan &amp; Pencairan Plafon KPR</CardTitle>
+                  <CardTitle>Pembayaran Konsumen &amp; Monitoring Pencairan KPR Konsumen</CardTitle>
                   <CardDescription>
-                    Agregasi arus kas terverifikasi, dana hangus pembatalan, dan progres termin pencairan bank.
+                    Monitoring pembayaran konsumen dan progres pencairan bank; bukan pendapatan FIM-Property.
                   </CardDescription>
                 </div>
                 <Landmark className="h-4 w-4 shrink-0 text-[#14532D]" strokeWidth={1.75} />
@@ -346,7 +404,7 @@ export function ReportsWorkspaceClient({
               <CardContent className="space-y-4">
                 <dl className="divide-y divide-[#F1F5F9] text-xs">
                   <div className="flex items-center justify-between py-2">
-                    <dt className="text-[#475569]">Gross Verified Cash Inflow</dt>
+                    <dt className="text-[#475569]">Total Pembayaran Konsumen Terverifikasi</dt>
                     <dd className="font-semibold text-[#0F172A] tabular-nums">
                       {formatRupiah(metrics.finance.grossVerifiedCashInflow)}
                     </dd>
@@ -359,7 +417,7 @@ export function ReportsWorkspaceClient({
                   </div>
                   <div className="flex items-center justify-between py-2">
                     <dt className="font-semibold text-[#0F172A]">
-                      Net Verified Cash Inflow
+                      Pembayaran Konsumen Bersih Terverifikasi
                     </dt>
                     <dd className="font-bold text-[#14532D] tabular-nums">
                       {formatRupiah(metrics.finance.netVerifiedCashInflow)}
@@ -377,11 +435,11 @@ export function ReportsWorkspaceClient({
 
                 <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
                   <p className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-[#64748B]">
-                    Ringkasan Pencairan KPR (SP3K / Completed)
+                    Monitoring Pencairan KPR Konsumen (SP3K / Completed)
                   </p>
                   <div className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
                     <div>
-                      <span className="text-[#64748B]">Plafon Disetujui</span>
+                      <span className="text-[#64748B]">Plafon KPR Konsumen</span>
                       <p className="font-semibold text-[#0F172A] tabular-nums">
                         {formatRupiah(metrics.kprDisbursementSummary.totalApprovedLoanPlafond)}
                       </p>
@@ -535,7 +593,7 @@ export function ReportsWorkspaceClient({
               <div>
                 <CardTitle>Performa per Sales Aktif</CardTitle>
                 <CardDescription>
-                  Rekap prospek aktif, jumlah closing, nilai kontrak, dan kas terverifikasi.
+                  Rekap prospek aktif, jumlah closing, total nilai transaksi properti, dan pembayaran konsumen terverifikasi.
                 </CardDescription>
               </div>
               <Users className="h-4 w-4 shrink-0 text-[#14532D]" strokeWidth={1.75} />
@@ -558,8 +616,8 @@ export function ReportsWorkspaceClient({
                           <th className="px-4 py-3">Tim</th>
                           <th className="px-4 py-3 text-right">Prospek (Total / HOT)</th>
                           <th className="px-4 py-3 text-right">Deal Closing</th>
-                          <th className="px-4 py-3 text-right">Nilai Kontrak Deal</th>
-                          <th className="px-5 py-3 text-right">Kas Terverifikasi</th>
+                          <th className="px-4 py-3 text-right">Total Nilai Transaksi Properti</th>
+                          <th className="px-5 py-3 text-right">Pembayaran Konsumen Terverifikasi</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[#F1F5F9]">
@@ -618,13 +676,13 @@ export function ReportsWorkspaceClient({
                             </span>
                           </div>
                           <div>
-                            <span className="text-[#64748B]">Nilai Deal:</span>
+                            <span className="text-[#64748B]">Nilai Transaksi:</span>
                             <p className="font-semibold text-[#14532D]">
                               {formatRupiah(row.closedWonDealsValue)}
                             </p>
                           </div>
                           <div>
-                            <span className="text-[#64748B]">Kas Masuk:</span>
+                            <span className="text-[#64748B]">Pembayaran Konsumen:</span>
                             <p className="font-semibold text-[#047857]">
                               {formatRupiah(row.verifiedCashInflow)}
                             </p>
